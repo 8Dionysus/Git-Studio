@@ -23,4 +23,7 @@ export GIT_STUDIO_STATE="$stage/state"
 python3 -m py_compile "$stage/git-studio-gtk"
 # An offline CLI smoke; does not touch any real repository or user's GitHub.
 file "$stage/git-studio" | grep -q 'x86-64'
+if strings "$stage/git-studio" | grep -E '/home/[^ /]+/\.cargo/|/abyss/Scratch/|/srv/abyss-machine/' >/dev/null; then
+    echo 'Private build path detected in executable; refusing release.' >&2; exit 1
+fi
 printf 'Verified standalone Fedora archive: %s\n' "$(basename "$archive")"

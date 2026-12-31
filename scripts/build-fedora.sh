@@ -3,6 +3,9 @@ set -euo pipefail
 umask 077
 root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root/studio"
+# Keep compiler diagnostics useful without embedding the maintainer's personal paths.
+sep=$'\x1f'
+export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$root=/src/git-studio${sep}--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/build/cargo${sep}--remap-path-prefix=$HOME=/build/home"
 version="$(awk -F'"' '/^version *=/ {print $2;exit}' Cargo.toml)"
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
 flags=(--locked); [[ "${CARGO_OFFLINE:-0}" != 1 ]] || flags+=(--offline)
