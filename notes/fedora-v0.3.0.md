@@ -1,0 +1,4 @@
+- Selected local Git repositories: independent verified bundles, deduplication and restore to new bare repositories.
+- Explicit bounded GitHub metadata archives, per-endpoint coverage and integrity checks; portable Android metadata export.
+- Native Fedora GTK4 UI, local SQLite cache and opt-in read-only refresh.
+- Not a full GitHub backup: excludes Git LFS, CI, binary assets, working-tree edits and private credentials. Preview build; synthetic backup/restore and archive tests passed.

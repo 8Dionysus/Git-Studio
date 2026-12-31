@@ -1,0 +1,60 @@
+{
+  "exported_at": 1798743468,
+  "profile": {
+    "followers": 8,
+    "following": 2,
+    "login": "fixture-developer",
+    "public_repos": 4
+  },
+  "repositories": [
+    {
+      "archived": false,
+      "backup": {
+        "coverage": [
+          "repository metadata",
+          "release tags and asset metadata only",
+          "no GitHub metadata archive",
+          "no local bundle",
+          "no issue bodies, comments, credentials, working tree or local paths"
+        ],
+        "git_bundle": null,
+        "github_metadata": null
+      },
+      "branch": "main",
+      "coverage": {
+        "git_bundle": "unknown",
+        "github_metadata": "unknown",
+        "refs": "unknown",
+        "releases": "cached",
+        "repository": "available"
+      },
+      "description": "Synthetic public fixture, no real account.",
+      "id": "github:fixture-developer/sample-studio",
+      "language": "Rust",
+      "name": "Sample Studio",
+      "private": false,
+      "refs": [],
+      "releases": [
+        {
+          "assets": [
+            {
+              "downloads": 7,
+              "name": "sample.tar.gz",
+              "size": 4096
+            }
+          ],
+          "draft": false,
+          "name": "First offline backup",
+          "prerelease": false,
+          "published": "2026-12-31T00:00:00Z",
+          "tag": "v0.2.0"
+        }
+      ],
+      "slug": "fixture-developer/sample-studio",
+      "source": "github",
+      "stars": 2,
+      "updated": "2026-12-31T00:00:00Z"
+    }
+  ],
+  "schema": "git-studio.portable/1"
+}

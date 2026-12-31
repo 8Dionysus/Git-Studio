@@ -1,0 +1,262 @@
+#!/usr/bin/python3
+"""GTK4 shell. Provider calls never block the UI thread, offline on launch."""
+import gi, os, pathlib, subprocess, threading, json, datetime, sys
+gi.require_version("Gtk","4.0")
+from gi.repository import Gtk, GLib, Gio
+BASE=pathlib.Path(__file__).resolve().parent
+CORE=pathlib.Path(os.environ.get("GIT_STUDIO_CORE",BASE/"target/release/git-studio"))
+def call(*args):
+    p=subprocess.run([str(CORE),*args],capture_output=True,text=True,timeout=600 if args and str(args[0]).startswith(("backup-","github-archive")) else 120)
+    if p.returncode: raise RuntimeError(p.stderr.strip() or "Ошибка источника")
+    return json.loads(p.stdout)
+def label(text,css=None):
+    l=Gtk.Label(label=text,xalign=0,wrap=True)
+    if css:l.add_css_class(css)
+    return l
+class Window(Gtk.ApplicationWindow):
+    def __init__(self,app):
+        super().__init__(application=app,title="Git Studio")
+        self.set_default_size(980,650);self.source="local";self.doc=None;self.current=None;self.generation=0;self.busy=False;self.cache=True;self.backup_store=None;self.github_archive_store=None
+        h=Gtk.HeaderBar();self.set_titlebar(h)
+        title=Gtk.Label(label="Git Studio");title.add_css_class("title");h.set_title_widget(title)
+        self.refresh_button=Gtk.Button.new_from_icon_name("view-refresh-symbolic");self.refresh_button.set_tooltip_text("Обновить выбранный источник");self.refresh_button.connect("clicked",self.refresh);h.pack_end(self.refresh_button)
+        self.cache_button=Gtk.ToggleButton.new_with_label("Кэш");self.cache_button.set_active(True);self.cache_button.set_tooltip_text("Сохранять будущие обновления локально");self.cache_button.connect("toggled",lambda b:setattr(self,"cache",b.get_active()));h.pack_end(self.cache_button)
+        self.snapshot_button=Gtk.Button.new_from_icon_name("document-save-symbolic");self.snapshot_button.set_tooltip_text("Сохранить версионный снимок метаданных");self.snapshot_button.connect("clicked",self.snapshot);h.pack_end(self.snapshot_button)
+        self.metrics_button=Gtk.Button.new_from_icon_name("utilities-system-monitor-symbolic");self.metrics_button.set_tooltip_text("Системные показатели");self.metrics_button.connect("clicked",self.show_metrics);h.pack_end(self.metrics_button)
+        root=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=12);root.set_margin_top(16);root.set_margin_bottom(16);root.set_margin_start(20);root.set_margin_end(20);self.set_child(root)
+        nav=Gtk.Box(spacing=6)
+        for text,source in [("Локальные","local"),("GitHub","github"),("Профиль","profile"),("Резервные копии","backups"),("Архивы GitHub","github_archives")]:
+            b=Gtk.Button(label=text);b.connect("clicked",lambda _,s=source:self.switch(s));nav.append(b)
+        root.append(nav)
+        self.status=label("Локальный режим", "dim-label");root.append(self.status)
+        self.search=Gtk.SearchEntry();self.search.set_placeholder_text("Найти репозиторий");self.search.connect("search-changed",lambda _:self.render());root.append(self.search)
+        pane=Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL);pane.set_position(400);pane.set_vexpand(True);root.append(pane)
+        self.lst=Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE);self.lst.add_css_class("boxed-list");self.lst.connect("row-selected",self.selected)
+        scroll=Gtk.ScrolledWindow();scroll.set_child(self.lst);pane.set_start_child(scroll)
+        self.detail=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=12);self.detail.set_margin_start(16);sc=Gtk.ScrolledWindow();sc.set_child(self.detail);pane.set_end_child(sc)
+        self.switch("local")
+    def clear(self,box):
+        while box.get_first_child():box.remove(box.get_first_child())
+    def async_call(self,args,done):
+        gen=self.generation
+        self.busy=True;self.refresh_button.set_sensitive(False)
+        def worker():
+            try: data,error=call(*args),None
+            except Exception as e:data,error=None,str(e)
+            GLib.idle_add(finish,data,error)
+        def finish(data,error):
+            if gen!=self.generation:return False
+            self.busy=False;self.refresh_button.set_sensitive(True)
+            if error:self.status.set_text(error)
+            else:done(data)
+            return False
+        threading.Thread(target=worker,daemon=True).start()
+    def switch(self,source):
+        self.snapshot_button.set_sensitive(source not in ("backups","github_archives"));self.cache_button.set_sensitive(source not in ("backups","github_archives"))
+        self.source=source;self.generation+=1;self.doc=None;self.current=None;self.render();self.status.set_text("Чтение локального кэша…")
+        if source=="backups":
+            if self.backup_store:self.show_backups()
+            else:self.status.set_text("Выберите приватный каталог резервных копий ↻")
+        elif source=="github_archives":
+            if self.github_archive_store:self.show_github_archives()
+            else:self.status.set_text("Выберите приватный каталог архивов GitHub ↻")
+        else:self.async_call(("cached",source),self.apply)
+    def apply(self,d):
+        self.doc=d
+        if d:
+            t=datetime.datetime.fromtimestamp(d["fetched_at"]).strftime("%d.%m %H:%M")
+            self.status.set_text(f"{d['provider']} · данные от {t} · доступны офлайн" if self.cache else f"{d['provider']} · данные от {t}")
+        else:self.status.set_text("Нет сохранённых данных. Нажмите обновить.")
+        self.render()
+    def refresh(self,*_):
+        if self.busy:return
+        if self.source=="backups":
+            self.choose_folder("Выберите существующий приватный каталог резервных копий",self.open_backup_store)
+            return
+        if self.source=="github_archives":
+            self.choose_folder("Выберите существующий приватный каталог архивов GitHub",self.open_github_archive_store)
+            return
+        args=["refresh",self.source]
+        if self.source=="local":
+            args += [x for x in os.environ.get("GIT_STUDIO_ROOTS","").split(os.pathsep) if x]
+            if len(args)==2:
+                args += [str(p) for p in [pathlib.Path.home()/"src",pathlib.Path.home()/"Projects",pathlib.Path.cwd()] if p.exists()]
+        if not self.cache:args.append("--no-cache")
+        self.status.set_text("Обновление… Предыдущие данные остаются доступны.")
+        self.async_call(tuple(args),self.apply)
+    def show_metrics(self,*_):
+        if self.busy:return
+        def done(d):
+            system=d["system"]
+            dlg=Gtk.Window(title="Системные показатели",transient_for=self,modal=True);dlg.set_default_size(380,250)
+            box=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=10);box.set_margin_top(20);box.set_margin_bottom(20);box.set_margin_start(20);box.set_margin_end(20);dlg.set_child(box)
+            def fmt(value,unit=1024*1024):return f"{value/unit:.1f} МиБ" if value is not None else "—"
+            for cap,k in [("RAM доступно","ram_available"),("RAM всего","ram_total"),("Swap занято","swap_used"),("Место на диске /","disk_available")]:box.append(label(f"{cap}: {fmt(system.get(k))}"))
+            box.append(label("Показатели общей Linux-системы. CPU и сеть требуют последовательных замеров.","dim-label"));dlg.present()
+        self.async_call(("metrics",),done)
+    def snapshot(self,*_):
+        if self.busy:return
+        self.async_call(("snapshot",self.source),lambda d:self.status.set_text("Снимок метаданных: "+d["hash"][:12]))
+    def render(self):
+        self.clear(self.lst);self.clear(self.detail)
+        if not self.doc:return
+        data=self.doc["data"]
+        if self.source in ("backups","github_archives"):
+            q=self.search.get_text().casefold()
+            for entry in data:
+                if q not in entry["repo_name"].casefold():continue
+                row=Gtk.ListBoxRow();row.entry=entry;box=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=4);box.set_margin_top(10);box.set_margin_bottom(10);box.set_margin_start(12);box.set_margin_end(12)
+                box.append(label(entry["repo_name"],"heading"));box.append(label(datetime.datetime.fromtimestamp(entry["created_at"]).strftime("%d.%m %H:%M")+(f" · {entry['refs_count']} refs · {entry['bundle_bytes']/1024:.1f} КиБ" if self.source=="backups" else f" · {entry['endpoint_count']} endpoints · {entry['metadata_bytes']/1024:.1f} КиБ · "+("полный в пределах выбора" if entry["complete"] else "частичный")),"dim-label"));row.set_child(box);self.lst.append(row)
+            return
+        if self.source=="profile":
+            self.detail.append(label(data.get("name") or data.get("login") or "Профиль","title-1"))
+            for k,t in [("login","Аккаунт"),("bio","Описание"),("public_repos","Публичных репозиториев"),("followers","Подписчики"),("following","Подписки")]:
+                self.detail.append(label(f"{t}: {data.get(k) if data.get(k) is not None else '—'}"))
+            return
+        q=self.search.get_text().casefold()
+        for entry in sorted(data,key=lambda x:(x.get("updated") or ""),reverse=True):
+            if q not in (entry["name"]+" "+(entry.get("description") or "")+" "+(entry.get("language") or "")).casefold():continue
+            row=Gtk.ListBoxRow();row.entry=entry;box=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=4);box.set_margin_top(10);box.set_margin_bottom(10);box.set_margin_start(12);box.set_margin_end(12)
+            box.append(label(entry["name"],"heading"));box.append(label(" · ".join(x for x in [entry.get("language"),entry.get("branch"),"private" if entry.get("private") else None] if x) or entry["source"],"dim-label"));row.set_child(box);self.lst.append(row)
+    def selected(self,_,row):
+        if not row:return
+        self.current=row.entry;self.clear(self.detail);r=row.entry
+        if self.source=="backups":
+            self.backup_details(r);return
+        if self.source=="github_archives":
+            self.github_archive_details(r);return
+        self.detail.append(label(r["name"],"title-1"));self.detail.append(label(r.get("description") or r["locator"],"dim-label"))
+        for key,caption in [("branch","Ветка"),("updated","Обновлено"),("language","Язык"),("stars","Звёзды"),("archived","Архив")]:
+            if r.get(key) is not None:self.detail.append(label(f"{caption} · {r[key]}"))
+        if r["source"]=="local":
+            b=Gtk.Button(label="Создать резервную копию Git…");b.connect("clicked",lambda *_:self.create_backup(r));self.detail.append(b)
+            self.detail.append(label("Только зафиксированная история Git, ветки, теги и refs. Не сохраняет рабочие/неотслеживаемые файлы, GitHub issues/PR и вложения, LFS.","dim-label"))
+        if r["source"]=="github":
+            rowbox=Gtk.Box(spacing=6)
+            cached=Gtk.Button(label="Релизы · офлайн");cached.connect("clicked",lambda *_:self.releases(r,False));rowbox.append(cached)
+            fresh=Gtk.Button(label="Обновить релизы");fresh.connect("clicked",lambda *_:self.releases(r,True));rowbox.append(fresh);self.detail.append(rowbox)
+            if not r.get("private"):
+                archive=Gtk.Button(label="Архивировать состояние GitHub…");archive.connect("clicked",lambda *_:self.create_github_archive(r));self.detail.append(archive)
+                linked=Gtk.Button(label="Архив GitHub + выбранный локальный bundle…");linked.connect("clicked",lambda *_:self.choose_folder("Выберите папку локального снимка с таким же именем репозитория (связь не проверяется удалённо)",lambda p:self.create_github_archive(r,p)));self.detail.append(linked)
+                self.detail.append(label("Метаданные репозитория, issues/PR/comments/reviews, releases и assets metadata. Не скачивает бинарные assets и не выполняет удалённых изменений.","dim-label"))
+            else:self.detail.append(label("Приватный архив только с явным --allow-private в CLI.","dim-label"))
+            self.releases_box=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=8);self.detail.append(self.releases_box)
+    def choose_folder(self,title,done):
+        chooser=Gtk.FileChooserNative(title=title,transient_for=self,action=Gtk.FileChooserAction.SELECT_FOLDER,accept_label="Выбрать",cancel_label="Отмена")
+        def result(_,response):
+            if response==Gtk.ResponseType.ACCEPT:
+                f=chooser.get_file();p=f.get_path() if f else None
+                if p:done(p)
+            chooser.destroy()
+        chooser.connect("response",result);chooser.show()
+    def create_backup(self,r):
+        if self.busy:return
+        # The chosen folder is merely the parent. Core creates its own private 0700 store.
+        def chosen(parent):
+            store=str(pathlib.Path(parent)/"Git Studio Backups")
+            self.status.set_text("Создание локальной копии…")
+            def done(d):
+                self.backup_store=store
+                dirty=d.get("dirty_evidence") or {}
+                self.status.set_text(("Состояние уже сохранено" if d["status"]=="unchanged" else "Резервная копия создана")+f" · {d['bundle_bytes']/1024:.1f} КиБ · Рабочая папка: {dirty.get('status','unknown')}")
+            self.async_call(("backup-create",r["locator"],store),done)
+        self.choose_folder("Куда создать приватный каталог Git Studio Backups?",chosen)
+    def open_backup_store(self,p):
+        self.backup_store=p;self.show_backups()
+    def show_backups(self):
+        self.status.set_text("Чтение снимков офлайн…")
+        def done(data):
+            self.doc={"data":data};self.status.set_text(f"{len(data)} резервных копий · метаданные офлайн · содержимое проверяется отдельно");self.render()
+        self.async_call(("backup-list",self.backup_store),done)
+    def backup_details(self,r):
+        self.detail.append(label(r["repo_name"],"title-1"))
+        self.detail.append(label("Состояние "+r["state_digest"][:16],"dim-label"))
+        self.detail.append(label(f"{r['refs_count']} refs · {r['bundle_bytes']/1024:.1f} КиБ"))
+        dirty=r.get("dirty_evidence") or {}
+        self.detail.append(label(f"Рабочая папка при сохранении: {dirty.get('status','unknown')} · изменено {dirty.get('tracked_changed','—')} · неотслеживаемых групп {dirty.get('untracked_groups','—')}","dim-label"))
+        metadata=r.get("offline_metadata")
+        if metadata:self.detail.append(label("Связанные офлайн-метаданные: "+str(metadata.get("cache_document_digest",""))[:12],"dim-label"))
+        self.detail.append(label("Копия зафиксированной истории Git. Не рабочая папка, не удалённый GitHub, не LFS-объекты.","dim-label"))
+        verify=Gtk.Button(label="Проверить целостность");verify.connect("clicked",lambda *_:self.verify_backup(r));self.detail.append(verify)
+        restore=Gtk.Button(label="Восстановить в новую bare-папку…");restore.connect("clicked",lambda *_:self.restore_backup(r));self.detail.append(restore)
+    def verify_backup(self,r):
+        if self.busy:return
+        self.status.set_text("Проверка локального bundle…")
+        self.async_call(("backup-verify",r["snapshot"]),lambda d:self.status.set_text(f"Проверено: {d['refs_count']} refs и хеш содержимого"))
+    def restore_backup(self,r):
+        if self.busy:return
+        def chosen(parent):
+            dlg=Gtk.Dialog(title="Новая папка восстановления",transient_for=self,modal=True);dlg.add_button("Отмена",Gtk.ResponseType.CANCEL);dlg.add_button("Восстановить",Gtk.ResponseType.OK)
+            entry=Gtk.Entry(text=r["repo_name"]+"-restored.git");dlg.get_content_area().append(entry)
+            def result(_,response):
+                name=entry.get_text();dlg.destroy()
+                if response!=Gtk.ResponseType.OK:return
+                if not name or name in (".","..") or "/" in name or "\x00" in name:self.status.set_text("Недопустимое имя");return
+                dest=str(pathlib.Path(parent)/name);self.status.set_text("Восстановление bare-репозитория и проверка fsck…")
+                self.async_call(("backup-restore",r["snapshot"],dest),lambda d:self.status.set_text(f"Восстановлено: {d['refs_count']} refs · без перезаписи"))
+            dlg.connect("response",result);dlg.present()
+        self.choose_folder("Выберите родительскую папку (будет создана новая bare-папка)",chosen)
+    def create_github_archive(self,r,bundle=None):
+        if self.busy:return
+        def chosen(parent):
+            store=str(pathlib.Path(parent)/"Git Studio GitHub Archives")
+            args=["github-archive",r["locator"],store]
+            if bundle:args.extend(["--bundle",bundle])
+            self.status.set_text("Чтение GitHub через API… Только выбранный репозиторий")
+            def done(d):
+                self.github_archive_store=store
+                self.status.set_text(("Состояние уже сохранено" if d["status"]=="unchanged" else "Архив создан")+f" · {d['request_count']} запросов · "+("полный в пределах выбора" if d["complete"] else "частичный"))
+            self.async_call(tuple(args),done)
+        self.choose_folder("Куда создать приватный каталог Git Studio GitHub Archives?",chosen)
+    def open_github_archive_store(self,p):
+        self.github_archive_store=p;self.show_github_archives()
+    def show_github_archives(self):
+        self.status.set_text("Чтение архивов GitHub офлайн…")
+        def done(data):
+            self.doc={"data":data};self.status.set_text(f"{len(data)} архивов · содержимое проверяется отдельно");self.render()
+        self.async_call(("github-archive-list",self.github_archive_store),done)
+    def github_archive_details(self,r):
+        self.detail.append(label(r["repo_name"],"title-1"))
+        self.detail.append(label("Состояние "+r["state_digest"][:16],"dim-label"))
+        self.detail.append(label(f"{r['endpoint_count']} endpoints · {r['metadata_bytes']/1024:.1f} КиБ"))
+        self.detail.append(label("Полный в пределах поддерживаемых endpoints" if r["complete"] else "Частичный: достигнуты ограничения"))
+        for item in r["limitations"]:self.detail.append(label(item,"dim-label"))
+        if r.get("local_bundle"):self.detail.append(label("Локальный bundle связан пользователем; удалённая идентичность не подтверждена.","dim-label"))
+        self.detail.append(label("Не включает Git-объекты без локальной копии, Git LFS, бинарные assets, wiki, Actions, secrets/config и автоматическое восстановление GitHub.","dim-label"))
+        verify=Gtk.Button(label="Проверить целостность и охват");verify.connect("clicked",lambda *_:self.verify_github_archive(r));self.detail.append(verify)
+        export=Gtk.Button(label="Экспорт переносимого JSON…");export.connect("clicked",lambda *_:self.export_portable(r));self.detail.append(export)
+    def verify_github_archive(self,r):
+        if self.busy:return
+        def done(d):
+            self.status.set_text(f"Целостность проверена · {len(d['coverage'])} endpoints")
+            for c in d["coverage"]:self.detail.append(label(f"{c['endpoint']} · {c['items']} элементов · "+("полный" if c['complete'] else "частичный"),"dim-label"))
+        self.async_call(("github-archive-verify",r["snapshot"]),done)
+    def export_portable(self,r):
+        if self.busy:return
+        chooser=Gtk.FileChooserNative(title="Сохранить выбранные метаданные (без текстов issues, локальных путей и токенов)",transient_for=self,action=Gtk.FileChooserAction.SAVE,accept_label="Экспорт",cancel_label="Отмена")
+        chooser.set_current_name("git-studio-portable.json")
+        def result(_,response):
+            if response==Gtk.ResponseType.ACCEPT:
+                f=chooser.get_file();p=f.get_path() if f else None
+                if p:self.async_call(("export-portable",r["repo_name"],p,"--archive",r["snapshot"]),lambda d:self.status.set_text(f"Экспортировано: {d['bytes']} байт"))
+            chooser.destroy()
+        chooser.connect("response",result);chooser.show()
+    def releases(self,r,fresh):
+        if self.busy:return
+        args=["refresh","releases",r["locator"]] if fresh else ["cached","releases:"+r["locator"]]
+        if fresh and not self.cache:args.append("--no-cache")
+        def done(d):
+            if self.current!=r:return
+            self.clear(self.releases_box)
+            if not d:self.releases_box.append(label("Нет сохранённых релизов"));return
+            if not d["data"]:self.releases_box.append(label("Релизов нет"));return
+            for x in d["data"]:
+                self.releases_box.append(label(x.get("name") or x.get("tag") or "Релиз","heading"))
+                self.releases_box.append(label(str(x.get("published") or "Черновик"),"dim-label"))
+                if x.get("body"):self.releases_box.append(label(x["body"][:3000]))
+                for a in x.get("assets") or []:self.releases_box.append(label(f"{a['name']} · {a['size']} Б · ↓ {a['downloads']}","dim-label"))
+        self.async_call(tuple(args),done)
+class App(Gtk.Application):
+    def __init__(self):super().__init__(application_id="org.abyss.GitStudio",flags=Gio.ApplicationFlags.NON_UNIQUE)
+    def do_activate(self):Window(self).present()
+if __name__=="__main__":sys.exit(App().run(sys.argv))

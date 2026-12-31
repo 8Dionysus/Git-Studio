@@ -1,0 +1,140 @@
+{
+  "schema": "git-studio.portable/1",
+  "exported_at": 1798732800,
+  "profile": {
+    "login": "fixture-developer",
+    "public_repos": 4,
+    "followers": 8,
+    "following": 2
+  },
+  "repositories": [
+    {
+      "name": "Sample Studio",
+      "slug": "fixture-developer/sample-studio",
+      "description": "Synthetic public fixture, no real account.",
+      "branch": "main",
+      "updated": "2026-12-31T00:00:00Z",
+      "language": "Rust",
+      "private": false,
+      "stars": 2,
+      "archived": false,
+      "releases": [
+        {
+          "tag": "v0.2.0",
+          "name": "First offline backup",
+          "published": "2026-12-31T00:00:00Z",
+          "draft": false,
+          "prerelease": false,
+          "assets": [
+            {
+              "name": "sample.tar.gz",
+              "size": 4096,
+              "downloads": 7
+            }
+          ]
+        }
+      ],
+      "refs": [
+        {
+          "name": "refs/heads/main",
+          "object_id": "1111111111111111111111111111111111111111",
+          "symbolic_target": null
+        },
+        {
+          "name": "refs/tags/v0.2.0",
+          "object_id": "2222222222222222222222222222222222222222",
+          "symbolic_target": null
+        }
+      ],
+      "backup": {
+        "git_bundle": {
+          "state_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "bundle_hash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "created_at": 1798732700,
+          "refs_count": 2,
+          "bundle_bytes": 6144,
+          "remote_identity_verified": false
+        },
+        "github_metadata": {
+          "state_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "metadata_hash": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "capture_finished_at": 1798732750,
+          "complete": true,
+          "endpoint_count": 10,
+          "metadata_bytes": 8192,
+          "limitations": []
+        },
+        "coverage": [
+          "repository metadata",
+          "release tags and asset metadata only",
+          "GitHub metadata archive receipt",
+          "user-selected local bundle receipt and refs; remote identity not verified",
+          "no issue bodies, comments, credentials, working tree or local paths"
+        ]
+      },
+      "id": "github:fixture-developer/sample-studio",
+      "source": "github",
+      "coverage": {
+        "repository": "available",
+        "releases": "archived",
+        "refs": "available",
+        "github_metadata": "available",
+        "git_bundle": "available"
+      }
+    },
+    {
+      "id": "local:9c02369d4d029210c596f029e62fcc7db768247490d0cc6880f727d6324cd844",
+      "source": "local",
+      "name": "Alpha Notes",
+      "slug": null,
+      "description": "Synthetic local repository.",
+      "branch": "main",
+      "updated": "2026-12-30T00:00:00Z",
+      "language": "Markdown",
+      "private": null,
+      "stars": null,
+      "archived": null,
+      "releases": [],
+      "refs": [],
+      "backup": {
+        "git_bundle": null,
+        "github_metadata": null,
+        "coverage": []
+      },
+      "coverage": {
+        "repository": "available",
+        "releases": "unknown",
+        "refs": "unknown",
+        "git_bundle": "unknown",
+        "github_metadata": "unknown"
+      }
+    },
+    {
+      "id": "github:fixture-developer/beta-toolkit",
+      "source": "github",
+      "name": "Beta Toolkit",
+      "slug": "fixture-developer/beta-toolkit",
+      "description": "Synthetic toolkit, no external account.",
+      "branch": "develop",
+      "updated": "2026-12-29T00:00:00Z",
+      "language": "Kotlin",
+      "private": false,
+      "stars": 9,
+      "archived": true,
+      "releases": [],
+      "refs": [],
+      "backup": {
+        "git_bundle": null,
+        "github_metadata": null,
+        "coverage": []
+      },
+      "coverage": {
+        "repository": "available",
+        "releases": "cached",
+        "refs": "unknown",
+        "git_bundle": "unknown",
+        "github_metadata": "unknown"
+      }
+    }
+  ]
+}

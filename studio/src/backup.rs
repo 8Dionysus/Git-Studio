@@ -1,0 +1,213 @@
+//! Private, local-only full Git bundle snapshots (no worktree or remote mutations).
+use anyhow::{Result,bail,Context};
+use serde::{Serialize,Deserialize};
+use serde_json::{json,Value};
+use std::{path::{Path,PathBuf},fs::{self,File},io::{Read,Write},process::{Command,Output},os::unix::{fs::{DirBuilderExt,OpenOptionsExt,PermissionsExt},process::CommandExt},collections::BTreeMap};
+const MAX_BUNDLE:u64=1024*1024*1024;
+const MAX_REFS:usize=10_000;
+const MANIFEST_LIMIT:u64=4*1024*1024;
+
+#[derive(Debug,Clone,Serialize,Deserialize,PartialEq,Eq)]
+struct State{object_format:String,head:String,symbolic_head:Option<String>,refs:BTreeMap<String,String>,symrefs:BTreeMap<String,String>}
+#[derive(Debug,Serialize,Deserialize)]
+struct Manifest{schema:u8,kind:String,repo_id:String,repo_name:String,created_at:u64,state:State,state_digest:String,bundle_hash:String,bundle_bytes:u64,dirty_evidence:Value,offline_metadata:Option<Value>}
+
+fn git_cmd(repo:Option<&Path>,args:&[&str],cap:bool)->Result<Output>{
+ let mut cmd=Command::new("timeout");cmd.args(["--kill-after=5s","120s","git","--no-optional-locks","-c","protocol.allow=never","-c","protocol.file.allow=always","-c","pack.threads=2","-c","pack.windowMemory=64m","-c","core.hooksPath=/dev/null","-c","core.fsmonitor=false","-c","core.untrackedCache=false","-c","submodule.recurse=false"]);
+ if let Some(p)=repo{cmd.arg("-C").arg(p);}
+ // No inherited Git directory, alternate object overrides, credential prompts,
+ // config injection or lazy fetch. Source repo's committed Git objects only.
+ let vars:Vec<_>=std::env::vars_os().filter_map(|(k,_)|k.to_string_lossy().starts_with("GIT_").then_some(k)).collect();
+ for k in vars{cmd.env_remove(k);}
+ cmd.env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL","/dev/null").env("GIT_NO_LAZY_FETCH","1").env("GIT_OPTIONAL_LOCKS","0").env("GIT_TERMINAL_PROMPT","0");
+ cmd.args(args);
+ if cap{unsafe{cmd.pre_exec(||{let lim=libc::rlimit{rlim_cur:MAX_BUNDLE as libc::rlim_t,rlim_max:MAX_BUNDLE as libc::rlim_t};if libc::setrlimit(libc::RLIMIT_FSIZE,&lim)!=0{return Err(std::io::Error::last_os_error())}Ok(())});}}
+ cmd.output().context("unable to run local Git")
+}
+fn git(repo:Option<&Path>,args:&[&str],cap:bool)->Result<String>{
+ let o=git_cmd(repo,args,cap)?;if !o.status.success(){bail!("local Git operation '{}' failed (exit {:?}); no snapshot/restore committed",args.first().unwrap_or(&""),o.status.code())}
+ if o.stdout.len()>MANIFEST_LIMIT as usize{bail!("Git metadata exceeds limit")}
+ Ok(String::from_utf8(o.stdout)?.trim_end().to_owned())
+}
+fn valid_oid(s:&str,len:usize)->bool{s.len()==len&&s.bytes().all(|b|b.is_ascii_hexdigit())}
+fn read_state(repo:&Path)->Result<State>{
+ let object_format=git(Some(repo),&["rev-parse","--show-object-format"],false)?;
+ let len=match object_format.as_str(){"sha1"=>40,"sha256"=>64,_=>bail!("unsupported Git object format")};
+ let head=git(Some(repo),&["rev-parse","--verify","HEAD"],false)?;
+ if !valid_oid(&head,len){bail!("invalid HEAD")}
+ let sym=git_cmd(Some(repo),&["symbolic-ref","-q","HEAD"],false)?;
+ let symbolic_head=if sym.status.success(){Some(String::from_utf8(sym.stdout)?.trim_end().to_owned())}else if sym.status.code()==Some(1){None}else{bail!("cannot inspect HEAD")};
+ let text=git(Some(repo),&["for-each-ref","--format=%(objectname) %(refname) %(symref)"],false)?;
+ let mut refs=BTreeMap::new();let mut symrefs=BTreeMap::new();
+ for line in text.lines(){let mut parts=line.splitn(3,' ');let oid=parts.next().context("invalid ref listing")?;let reference=parts.next().context("invalid ref listing")?;
+ if !valid_oid(oid,len)||!reference.starts_with("refs/")||reference.len()>1024{bail!("invalid ref")};refs.insert(reference.to_owned(),oid.to_owned());
+ if let Some(target)=parts.next().filter(|x|!x.is_empty()){if !target.starts_with("refs/")||target.len()>1024{bail!("invalid symbolic ref")}symrefs.insert(reference.to_owned(),target.to_owned());}
+ if refs.len()>MAX_REFS{bail!("ref count exceeds limit")}}
+ if refs.is_empty(){bail!("repository has no named refs")}
+ if let Some(h)=&symbolic_head{if refs.get(h)!=Some(&head){bail!("symbolic HEAD changed")}}
+ Ok(State{object_format,head,symbolic_head,refs,symrefs})
+}
+fn digest(s:&State)->Result<String>{Ok(blake3::hash(&serde_json::to_vec(s)?).to_hex().to_string())}
+fn valid_hash(v:&str)->bool{v.len()==64&&v.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))}
+fn file_hash(p:&Path,limit:u64)->Result<(String,u64)>{
+ let mut f=File::from(rustix::fs::open(p,rustix::fs::OFlags::RDONLY|rustix::fs::OFlags::NOFOLLOW|rustix::fs::OFlags::NONBLOCK|rustix::fs::OFlags::CLOEXEC,rustix::fs::Mode::empty())?);
+ let m=f.metadata()?;if !m.is_file()||m.len()>limit{bail!("file exceeds backup limit")}
+ let mut h=blake3::Hasher::new();let mut buf=[0u8;65536];let mut n=0;
+ loop{let r=f.read(&mut buf)?;if r==0{break}n+=r as u64;if n>limit{bail!("file exceeds backup limit")}h.update(&buf[..r]);}
+ if n!=m.len()||f.metadata()?.modified()?!=m.modified()?{bail!("file changed during hashing")}
+ Ok((h.finalize().to_hex().to_string(),n))
+}
+pub(crate) fn new_private(p:&Path)->Result<()>{fs::DirBuilder::new().mode(0o700).create(p)?;Ok(())}
+pub(crate) fn private_dir(p:&Path)->Result<PathBuf>{
+ let m=fs::symlink_metadata(p)?;if !m.is_dir()||m.file_type().is_symlink()||m.permissions().mode()&0o077!=0{bail!("backup directory must be private (0700), not a symlink")}
+ Ok(p.canonicalize()?)
+}
+pub(crate) fn resolve_new(p:&Path)->Result<PathBuf>{
+ let name=p.file_name().context("destination must name a new folder")?;
+ let parent=p.parent().filter(|x|!x.as_os_str().is_empty()).unwrap_or(Path::new(".")).canonicalize()?;
+ let target=parent.join(name);
+ if fs::symlink_metadata(&target).is_ok(){bail!("destination already exists")}
+ Ok(target)
+}
+pub(crate) struct Staging(pub(crate) PathBuf);
+impl Staging{
+ pub(crate) fn new(parent:&Path)->Result<Self>{
+   for i in 0..100{let p=parent.join(format!(".git-studio-stage-{}-{}-{i}",std::process::id(),super::now()));match new_private(&p){Ok(())=>return Ok(Self(p)),Err(_) if p.exists()=>continue,Err(e)=>return Err(e)}}
+   bail!("unable to reserve private staging directory")
+ }
+}
+impl Drop for Staging{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
+pub(crate) fn publish(from:&Path,to:&Path)->Result<()>{use rustix::fs::{renameat_with,CWD,RenameFlags};renameat_with(CWD,from,CWD,to,RenameFlags::NOREPLACE)?;File::open(to.parent().context("missing destination parent")?)?.sync_all()?;Ok(())}
+fn bundle_path(dir:&Path)->PathBuf{dir.join("repository.bundle")}
+fn manifest(dir:&Path)->Result<Manifest>{
+ let dir=private_dir(dir)?;
+ let p=dir.join("manifest.json");
+ let mut f=File::from(rustix::fs::open(&p,rustix::fs::OFlags::RDONLY|rustix::fs::OFlags::NOFOLLOW|rustix::fs::OFlags::NONBLOCK|rustix::fs::OFlags::CLOEXEC,rustix::fs::Mode::empty())?);
+ if !f.metadata()?.is_file()||f.metadata()?.len()>MANIFEST_LIMIT{bail!("invalid backup manifest")}
+ let mut data=vec![];(&mut f).take(MANIFEST_LIMIT+1).read_to_end(&mut data)?;if data.len()>MANIFEST_LIMIT as usize{bail!("oversized manifest")}
+ let m:Manifest=serde_json::from_slice(&data)?;
+ if m.schema!=1||m.kind!="git-bundle-full"||!valid_hash(&m.repo_id)||!valid_hash(&m.state_digest)||!valid_hash(&m.bundle_hash)||digest(&m.state)?!=m.state_digest||m.bundle_bytes>MAX_BUNDLE||m.state.refs.len()>MAX_REFS{bail!("invalid backup manifest")}
+ Ok(m)
+}
+fn check_bundle(dir:&Path,m:&Manifest)->Result<()>{
+ let (hash,n)=file_hash(&bundle_path(dir),MAX_BUNDLE)?;
+ if hash!=m.bundle_hash||n!=m.bundle_bytes{bail!("bundle integrity mismatch")}
+ let p=bundle_path(dir);let s=p.to_str().context("non UTF-8 bundle path")?;
+ let text=git(None,&["bundle","list-heads",s],false)?;
+ let mut values=BTreeMap::new();
+ for l in text.lines(){let (oid,r)=l.split_once(' ').context("invalid bundle ref")?;values.insert(r.to_owned(),oid.to_owned());}
+ if values.remove("HEAD").is_some_and(|x|x!=m.state.head){bail!("bundle HEAD differs")}
+ if values!=m.state.refs{bail!("bundle refs differ from manifest")}
+ Ok(())
+}
+fn init_verify(dir:&Path,m:&Manifest,temp:&Path)->Result<()>{
+ let check=temp.join("verify.git");let checkstr=check.to_str().context("non UTF-8 temp")?;
+ git(None,&["init","--bare",&format!("--object-format={}",m.state.object_format),checkstr],true)?;
+ let bundle=bundle_path(dir);let bundle=bundle.to_str().context("non UTF-8 bundle")?;
+ git(Some(&check),&["bundle","verify",bundle],false)?;
+ Ok(())
+}
+pub(crate) fn ensure_external_destination(parent:&Path)->Result<()>{
+ let inside=git_cmd(Some(parent),&["rev-parse","--is-inside-work-tree"],false)?;
+ let bare=git_cmd(Some(parent),&["rev-parse","--is-bare-repository"],false)?;
+ if (inside.status.success()&&inside.stdout.starts_with(b"true"))||(bare.status.success()&&bare.stdout.starts_with(b"true")){bail!("destination cannot be inside an existing Git repository")}
+ Ok(())
+}
+fn dirty_evidence(repo:&Path,bare:bool)->Value{
+ if bare{return json!({"status":"bare","tracked_changed":0,"untracked_groups":0})}
+ let Ok(o)=git_cmd(Some(repo),&["status","--porcelain=v1","-z","--untracked-files=normal","--ignore-submodules=all"],false)else{return json!({"status":"unknown"})};
+ if !o.status.success()||o.stdout.len()>MANIFEST_LIMIT as usize{return json!({"status":"unknown"})}
+ let mut tracked=0;let mut untracked=0;let mut parts=o.stdout.split(|b|*b==0);
+ while let Some(item)=parts.next(){if item.len()<3{continue}match &item[..2]{b"??"=>untracked+=1,b"!!"=>{},xy=>{tracked+=1;if xy.contains(&b'R')||xy.contains(&b'C'){let _=parts.next();}}}}
+ json!({"status":if tracked+untracked==0{"clean"}else{"dirty"},"tracked_changed":tracked,"untracked_groups":untracked,"submodules_ignored":true})
+}
+pub fn create(repo:&Path,store:&Path,metadata:Option<Value>)->Result<Value>{
+ let repo=repo.canonicalize()?;if !repo.is_dir(){bail!("not a repository directory")}
+ // Require exact repository root, not subdirectory. Bare repos also allowed.
+ let bare=git(Some(&repo),&["rev-parse","--is-bare-repository"],false)?=="true";
+ let top=if bare{git(Some(&repo),&["rev-parse","--absolute-git-dir"],false)?}else{git(Some(&repo),&["rev-parse","--show-toplevel"],false)?};
+ if Path::new(&top).canonicalize()?!=repo{bail!("select exact repository root")}
+ if git(Some(&repo),&["rev-parse","--is-shallow-repository"],false)?=="true"{bail!("shallow repository cannot provide a complete bundle")}
+ let promisor=git_cmd(Some(&repo),&["config","--get-regexp","^remote[.].*[.]promisor$"],false)?;
+ if promisor.status.success(){bail!("partial/promisor repository refused; offline completeness unavailable")}
+ let alternate=git(Some(&repo),&["rev-parse","--git-path","objects/info/alternates"],false)?;
+ let alt=Path::new(&alternate);let alt=if alt.is_absolute(){alt.to_path_buf()}else{repo.join(alt)};
+ if alt.exists(){bail!("alternate object database refused for isolated backup")}
+ let store=if fs::symlink_metadata(store).is_ok(){private_dir(store)?}else{
+  let target=resolve_new(store)?;ensure_external_destination(target.parent().context("missing backup parent")?)?;if target.starts_with(&repo){bail!("backup destination must be outside source repository")}new_private(&target)?;target
+ };
+ ensure_external_destination(&store)?;
+ if store.starts_with(&repo)||repo.starts_with(&store){bail!("backup store and source repository must be separate")}
+ let state=read_state(&repo)?;let dirty=dirty_evidence(&repo,bare);
+ let state_digest=digest(&state)?;let repo_id=blake3::hash(repo.as_os_str().as_encoded_bytes()).to_hex().to_string();
+ let snapshot_id=blake3::hash(format!("{repo_id}:{state_digest}").as_bytes()).to_hex().to_string();
+ let dest=store.join(&snapshot_id);
+ if fs::symlink_metadata(&dest).is_ok(){
+  let m=manifest(&dest)?;if m.repo_id!=repo_id||m.state!=state{bail!("existing backup identity mismatch")}check_bundle(&dest,&m)?;
+  return Ok(json!({"status":"unchanged","snapshot":dest,"state_digest":state_digest,"bundle_bytes":m.bundle_bytes,"bundle_hash":m.bundle_hash,"dirty_evidence":dirty,"snapshot_dirty_evidence":m.dirty_evidence,"offline_metadata":m.offline_metadata}))
+ }
+ let stage=Staging::new(&store)?;let snapshot=stage.0.join("snapshot");new_private(&snapshot)?;
+ let bundle=bundle_path(&snapshot);let b=bundle.to_str().context("non UTF-8 path")?;
+ git(Some(&repo),&["bundle","create",b,"--all","HEAD"],true)?;
+ fs::set_permissions(&bundle,fs::Permissions::from_mode(0o600))?;
+ if read_state(&repo)?!=state{bail!("repository refs changed during backup; retry")}
+ let (bundle_hash,bundle_bytes)=file_hash(&bundle,MAX_BUNDLE)?;
+ let m=Manifest{schema:1,kind:"git-bundle-full".into(),repo_id,repo_name:repo.file_name().unwrap_or_default().to_string_lossy().into(),created_at:super::now(),state,state_digest:state_digest.clone(),bundle_hash:bundle_hash.clone(),bundle_bytes,dirty_evidence:dirty.clone(),offline_metadata:metadata.clone()};
+ check_bundle(&snapshot,&m)?;init_verify(&snapshot,&m,&stage.0)?;
+ let mut f=fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(snapshot.join("manifest.json"))?;f.write_all(&serde_json::to_vec_pretty(&m)?)?;f.sync_all()?;
+ File::open(&bundle)?.sync_all()?;File::open(&snapshot)?.sync_all()?;
+ publish(&snapshot,&dest)?;
+ Ok(json!({"status":"created","snapshot":dest,"state_digest":state_digest,"bundle_bytes":bundle_bytes,"bundle_hash":bundle_hash,"dirty_evidence":dirty,"offline_metadata":metadata}))
+}
+pub fn list(store:&Path)->Result<Value>{
+ let store=private_dir(store)?;let mut items=vec![];
+ for e in fs::read_dir(store)?{let e=e?;if items.len()>=1000{bail!("snapshot listing exceeds 1000 entries")}if !valid_hash(&e.file_name().to_string_lossy())||!e.file_type()?.is_dir(){continue}
+  if let Ok(m)=manifest(&e.path()){items.push(json!({"snapshot":e.path(),"repo_name":m.repo_name,"created_at":m.created_at,"state_digest":m.state_digest,"bundle_bytes":m.bundle_bytes,"refs_count":m.state.refs.len(),"head":m.state.symbolic_head,"verified":false,"dirty_evidence":m.dirty_evidence,"offline_metadata":m.offline_metadata}));}
+ }
+ items.sort_by_key(|v|std::cmp::Reverse(v["created_at"].as_u64()));
+ Ok(json!(items))
+}
+pub fn verify(dir:&Path)->Result<Value>{
+ let dir=private_dir(dir)?;let m=manifest(&dir)?;check_bundle(&dir,&m)?;
+ // Verification is deliberately independent of source repo.
+ let parent=dir.parent().context("snapshot parent missing")?;let stage=Staging::new(parent)?;init_verify(&dir,&m,&stage.0)?;
+ Ok(json!({"status":"verified","state_digest":m.state_digest,"bundle_hash":m.bundle_hash,"bundle_bytes":m.bundle_bytes,"refs_count":m.state.refs.len()}))
+}
+pub fn restore(dir:&Path,dest:&Path)->Result<Value>{
+ let dir=private_dir(dir)?;let m=manifest(&dir)?;check_bundle(&dir,&m)?;
+ let dest=resolve_new(dest)?;if dest.starts_with(&dir){bail!("restore must be outside snapshot")}
+ let parent=dest.parent().context("missing parent")?;ensure_external_destination(parent)?;let stage=Staging::new(parent)?;
+ init_verify(&dir,&m,&stage.0)?;
+ let restored=stage.0.join("restore.git");let r=restored.to_str().context("non UTF-8 path")?;
+ let bundle=bundle_path(&dir);let b=bundle.to_str().context("non UTF-8 path")?;
+ git(None,&["clone","--mirror","--no-local","--no-hardlinks","--",b,r],true)?;
+ // Remove only the local transport configuration, not refs/remotes; no network.
+ git(Some(&restored),&["config","--remove-section","remote.origin"],false)?;
+ for (reference,target) in &m.state.symrefs{git(Some(&restored),&["symbolic-ref",reference,target],false)?;}
+ if let Some(h)=&m.state.symbolic_head {git(Some(&restored),&["symbolic-ref","HEAD",h],false)?;}else{git(Some(&restored),&["update-ref","--no-deref","HEAD",&m.state.head],false)?;}
+ if read_state(&restored)?!=m.state{bail!("restored reference state differs")}
+ git(Some(&restored),&["fsck","--full","--no-dangling"],false)?;
+ fs::set_permissions(&restored,fs::Permissions::from_mode(0o700))?;
+ File::open(&restored)?.sync_all()?;
+ publish(&restored,&dest)?;
+ Ok(json!({"status":"restored","kind":"bare-mirror","destination":dest,"state_digest":m.state_digest,"refs_count":m.state.refs.len()}))
+}
+
+/// Explicit local receipt relation, no remote URL/credentials inspected.
+/// Name match alone cannot establish that a local repository is the remote.
+pub(crate) fn linked_receipt(dir:&Path,slug:&str)->Result<Value>{
+ let dir=private_dir(dir)?;let m=manifest(&dir)?;
+ let expected=slug.rsplit('/').next().context("invalid repository slug")?;
+ if !m.repo_name.trim_end_matches(".git").eq_ignore_ascii_case(expected){bail!("local bundle repository name does not match selected GitHub repo")}
+ check_bundle(&dir,&m)?;
+ Ok(json!({"relationship":"user_selected_local_bundle_name_match","remote_identity_verified":false,"state_digest":m.state_digest,"bundle_hash":m.bundle_hash,"created_at":m.created_at,"local_bundle_repo_id":m.repo_id,"refs_count":m.state.refs.len(),"bundle_bytes":m.bundle_bytes}))
+}
+
+pub(crate) fn portable_receipt(dir:&Path,slug:&str)->Result<(Value,Vec<Value>)>{
+ let dir=private_dir(dir)?;let m=manifest(&dir)?;
+ let expected=slug.rsplit('/').next().context("invalid repository slug")?;
+ if !m.repo_name.trim_end_matches(".git").eq_ignore_ascii_case(expected){bail!("local bundle name does not match selected repository")}
+ check_bundle(&dir,&m)?;
+ let refs=m.state.refs.iter().map(|(name,id)|json!({"name":name,"object_id":id,"symbolic_target":m.state.symrefs.get(name)})).collect();
+ Ok((json!({"state_digest":m.state_digest,"bundle_hash":m.bundle_hash,"created_at":m.created_at,"refs_count":m.state.refs.len(),"bundle_bytes":m.bundle_bytes,"remote_identity_verified":false}),refs))
+}

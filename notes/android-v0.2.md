@@ -1,0 +1,4 @@
+- Native GitHub App device-code login with browser consent, public and selected installation repositories, profile and metadata.
+- Encrypted device-local cache, expiring token rotation, offline fallback and local sign-out.
+- Portable snapshot import, validated history and source coverage; no automatic network activity.
+- Android 14+ / ARM64. Preview: synthetic authorization/offline QA passed; real user login and physical-device validation pending.

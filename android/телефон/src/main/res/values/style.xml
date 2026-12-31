@@ -1,0 +1,8 @@
+<resources>
+    <color name="ground">#0F1113</color>
+    <style name="GitStudio" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/ground</item>
+        <item name="android:windowSplashScreenBackground">@color/ground</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@drawable/icon_front</item>
+    </style>
+</resources>

@@ -1,0 +1,14 @@
+**/target/
+**/build/
+**/.gradle/
+**/.kotlin/
+**/local.properties
+**/.qa/
+release-assets/
+*.apk
+*.aab
+*.jks
+*.p12
+*.keystore
+.env*
+*.log

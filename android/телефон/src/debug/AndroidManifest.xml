@@ -1,0 +1,5 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <instrumentation android:name=".SnapshotQaInstrumentation" android:targetPackage="work.maister.gitstudio"/>
+    <instrumentation android:name=".GithubQaInstrumentation" android:targetPackage="work.maister.gitstudio"/>
+    <application><activity android:name=".GithubMockActivity" android:exported="true"/></application>
+</manifest>
