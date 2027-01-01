@@ -1,11 +1,11 @@
 # Releases
-Platform versions are independent. Use tags `fedora-v0.3.1` and `android-v0.3`, with brief notes in notes/.
+Platform versions are independent. Use tags `fedora-v0.3.2` and `android-v0.3`, with brief notes in notes/.
 
 ## Build / verify
 Fedora x86-64, Rust with Cargo, system SQLite, Python 3/PyGObject/GTK4, git, gh (only for explicit GitHub GET).
 ```sh
 scripts/build-fedora.sh
-scripts/verify-fedora.sh release-assets/Git-Studio-0.3.1-fedora-x86_64.tar.gz
+scripts/verify-fedora.sh release-assets/Git-Studio-0.3.2-fedora-x86_64.tar.gz
 ```
 Android: JDK 21, Gradle 9.9.4, Android SDK 37.2 + Build Tools 37.0.0. Existing signed APKs are update-compatible only with the same signer; do not create a new signing key for preview updates.
 ```sh

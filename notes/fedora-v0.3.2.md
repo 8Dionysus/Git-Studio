@@ -1,0 +1,4 @@
+- Local GitHub bundle identity now follows normalized canonical owner/repository from direct local origin configuration, not checkout folder name. Archive and portable link reject wrong owner or repository before remote reads.
+- HTTPS/SSH github.com forms only; raw URLs, credentials, query/fragment, rewrites/includes and ambiguous multiple origins are not preserved.
+- Old snapshots remain independently verifiable/restorable. A fresh backup creates a separate schema-2 snapshot (origin included in ID); legacy/no-origin cannot be newly linked by basename. No remote identity attestation.
+- Preview: synthetic checkout with different basename, exact slug selection, mismatch/unsafe URL refusal, schema-1 and immutable backup compatibility.

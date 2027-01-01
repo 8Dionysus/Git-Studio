@@ -10,7 +10,7 @@ const MANIFEST_LIMIT:u64=4*1024*1024;
 #[derive(Debug,Clone,Serialize,Deserialize,PartialEq,Eq)]
 struct State{object_format:String,head:String,symbolic_head:Option<String>,refs:BTreeMap<String,String>,symrefs:BTreeMap<String,String>}
 #[derive(Debug,Serialize,Deserialize)]
-struct Manifest{schema:u8,kind:String,repo_id:String,repo_name:String,created_at:u64,state:State,state_digest:String,bundle_hash:String,bundle_bytes:u64,dirty_evidence:Value,offline_metadata:Option<Value>}
+struct Manifest{schema:u8,kind:String,repo_id:String,repo_name:String,#[serde(default,skip_serializing_if="Option::is_none")] origin_repo:Option<String>,created_at:u64,state:State,state_digest:String,bundle_hash:String,bundle_bytes:u64,dirty_evidence:Value,offline_metadata:Option<Value>}
 
 fn git_cmd(repo:Option<&Path>,args:&[&str],cap:bool)->Result<Output>{
  let mut cmd=Command::new("timeout");cmd.args(["--kill-after=5s","120s","git","--no-optional-locks","-c","protocol.allow=never","-c","protocol.file.allow=always","-c","pack.threads=2","-c","pack.windowMemory=64m","-c","core.hooksPath=/dev/null","-c","core.fsmonitor=false","-c","core.untrackedCache=false","-c","submodule.recurse=false"]);
@@ -28,6 +28,35 @@ fn git(repo:Option<&Path>,args:&[&str],cap:bool)->Result<String>{
  let o=git_cmd(repo,args,cap)?;if !o.status.success(){bail!("local Git operation '{}' failed (exit {:?}); no snapshot/restore committed",args.first().unwrap_or(&""),o.status.code())}
  if o.stdout.len()>MANIFEST_LIMIT as usize{bail!("Git metadata exceeds limit")}
  Ok(String::from_utf8(o.stdout)?.trim_end().to_owned())
+}
+// Only canonical github.com origin forms. No URL rewriting, includes,
+/// alternate hosts, ports, HTTPS userinfo, query, fragments or arbitrary SSH
+/// users. Git's fixed SSH user "git" is a transport literal, not a credential.
+fn normalize_repo_slug(s:&str)->Option<String>{
+ if !super::slug(s){return None}
+ let (owner,repo)=s.split_once('/')?;
+ if owner.len()>39||!owner.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-')||
+    !owner.as_bytes().first()?.is_ascii_alphanumeric()||!owner.as_bytes().last()?.is_ascii_alphanumeric(){return None}
+ let normalized=format!("{owner}/{repo}").to_ascii_lowercase();
+ if ["ghp_","github_pat_","gho_","ghu_","ghs_","ghr_"].iter().any(|p|normalized.contains(p)){return None}
+ Some(normalized)
+}
+fn origin_slug(url:&str)->Option<String>{
+ let suffix=url.strip_prefix("https://github.com/")
+  .or_else(||url.strip_prefix("ssh://git@github.com/"))
+  .or_else(||url.strip_prefix("ssh://github.com/"))
+  .or_else(||url.strip_prefix("git@github.com:"))?;
+ normalize_repo_slug(suffix.strip_suffix(".git").unwrap_or(suffix))
+}
+fn local_origin(repo:&Path)->Result<Option<String>>{
+ // Direct local config only, not git remote get-url (which may rewrite).
+ // Never log or serialize raw config bytes, including rejected credentials.
+ let o=git_cmd(Some(repo),&["config","--local","--no-includes","--null","--get-all","remote.origin.url"],false)?;
+ if !o.status.success(){if o.status.code()==Some(1){return Ok(None)}bail!("cannot inspect local origin configuration")}
+ if o.stdout.len()>2048{return Ok(None)}
+ let Some(raw)=o.stdout.strip_suffix(&[0])else{return Ok(None)};
+ if raw.contains(&0){return Ok(None)} // ambiguous/multiple origins
+ Ok(std::str::from_utf8(raw).ok().and_then(origin_slug))
 }
 fn valid_oid(s:&str,len:usize)->bool{s.len()==len&&s.bytes().all(|b|b.is_ascii_hexdigit())}
 fn read_state(repo:&Path)->Result<State>{
@@ -108,7 +137,8 @@ fn manifest(dir:&Path)->Result<Manifest>{
  if !f.metadata()?.is_file()||f.metadata()?.len()>MANIFEST_LIMIT{bail!("invalid backup manifest")}
  let mut data=vec![];(&mut f).take(MANIFEST_LIMIT+1).read_to_end(&mut data)?;if data.len()>MANIFEST_LIMIT as usize{bail!("oversized manifest")}
  let m:Manifest=serde_json::from_slice(&data)?;
- if m.schema!=1||m.kind!="git-bundle-full"||!valid_hash(&m.repo_id)||!valid_hash(&m.state_digest)||!valid_hash(&m.bundle_hash)||digest(&m.state)?!=m.state_digest||m.bundle_bytes>MAX_BUNDLE||m.state.refs.len()>MAX_REFS{bail!("invalid backup manifest")}
+ if !matches!(m.schema,1|2)||m.kind!="git-bundle-full"||!valid_hash(&m.repo_id)||!valid_hash(&m.state_digest)||!valid_hash(&m.bundle_hash)||digest(&m.state)?!=m.state_digest||m.bundle_bytes>MAX_BUNDLE||m.state.refs.len()>MAX_REFS{bail!("invalid backup manifest")}
+ if (m.schema==1&&m.origin_repo.is_some())||m.origin_repo.as_ref().is_some_and(|v|normalize_repo_slug(v).as_ref()!=Some(v)){bail!("invalid local origin identity")}
  validate_state(&m.state)?;
  Ok(m)
 }
@@ -161,13 +191,14 @@ pub fn create(repo:&Path,store:&Path,metadata:Option<Value>)->Result<Value>{
  };
  ensure_external_destination(&store)?;
  if store.starts_with(&repo)||repo.starts_with(&store){bail!("backup store and source repository must be separate")}
- let state=read_state(&repo)?;let dirty=dirty_evidence(&repo,bare);
+ let origin_repo=local_origin(&repo)?;let state=read_state(&repo)?;let dirty=dirty_evidence(&repo,bare);
  let state_digest=digest(&state)?;let repo_id=blake3::hash(repo.as_os_str().as_encoded_bytes()).to_hex().to_string();
- let snapshot_id=blake3::hash(format!("{repo_id}:{state_digest}").as_bytes()).to_hex().to_string();
+ let snapshot_id=blake3::hash(format!("v2:{repo_id}:{state_digest}:{}",origin_repo.as_deref().unwrap_or("no-origin")).as_bytes()).to_hex().to_string();
  let dest=store.join(&snapshot_id);
  if fs::symlink_metadata(&dest).is_ok(){
-  let m=manifest(&dest)?;if m.repo_id!=repo_id||m.state!=state{bail!("existing backup identity mismatch")}check_bundle(&dest,&m)?;
-  return Ok(json!({"status":"unchanged","snapshot":dest,"state_digest":state_digest,"bundle_bytes":m.bundle_bytes,"bundle_hash":m.bundle_hash,"dirty_evidence":dirty,"snapshot_dirty_evidence":m.dirty_evidence,"offline_metadata":m.offline_metadata,"coverage":coverage(&m),"verification":check_level(false)}))
+  let m=manifest(&dest)?;if m.schema!=2||m.repo_id!=repo_id||m.state!=state||m.origin_repo!=origin_repo{bail!("existing backup identity mismatch")}check_bundle(&dest,&m)?;
+  if local_origin(&repo)?!=origin_repo{bail!("local origin changed during backup; retry")}
+  return Ok(json!({"status":"unchanged","snapshot":dest,"origin_repo":m.origin_repo,"state_digest":state_digest,"bundle_bytes":m.bundle_bytes,"bundle_hash":m.bundle_hash,"dirty_evidence":dirty,"snapshot_dirty_evidence":m.dirty_evidence,"offline_metadata":m.offline_metadata,"coverage":coverage(&m),"verification":check_level(false)}))
  }
  let stage=Staging::new(&store)?;let snapshot=stage.0.join("snapshot");new_private(&snapshot)?;
  let bundle=bundle_path(&snapshot);let b=bundle.to_str().context("non UTF-8 path")?;
@@ -175,17 +206,18 @@ pub fn create(repo:&Path,store:&Path,metadata:Option<Value>)->Result<Value>{
  fs::set_permissions(&bundle,fs::Permissions::from_mode(0o600))?;
  if read_state(&repo)?!=state{bail!("repository refs changed during backup; retry")}
  let (bundle_hash,bundle_bytes)=file_hash(&bundle,MAX_BUNDLE)?;
- let m=Manifest{schema:1,kind:"git-bundle-full".into(),repo_id,repo_name:repo.file_name().unwrap_or_default().to_string_lossy().into(),created_at:super::now(),state,state_digest:state_digest.clone(),bundle_hash:bundle_hash.clone(),bundle_bytes,dirty_evidence:dirty.clone(),offline_metadata:metadata.clone()};
+ let m=Manifest{schema:2,kind:"git-bundle-full".into(),repo_id,repo_name:repo.file_name().unwrap_or_default().to_string_lossy().into(),origin_repo:origin_repo.clone(),created_at:super::now(),state,state_digest:state_digest.clone(),bundle_hash:bundle_hash.clone(),bundle_bytes,dirty_evidence:dirty.clone(),offline_metadata:metadata.clone()};
  check_bundle(&snapshot,&m)?;init_verify(&snapshot,&m,&stage.0)?;restore_checked(&snapshot,&m,&stage.0)?;
+ if local_origin(&repo)?!=origin_repo{bail!("local origin changed during backup; retry")}
  let mut f=fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(snapshot.join("manifest.json"))?;f.write_all(&serde_json::to_vec_pretty(&m)?)?;f.sync_all()?;
  File::open(&bundle)?.sync_all()?;File::open(&snapshot)?.sync_all()?;
  publish(&snapshot,&dest)?;
- Ok(json!({"status":"created","snapshot":dest,"state_digest":state_digest,"bundle_bytes":bundle_bytes,"bundle_hash":bundle_hash,"dirty_evidence":dirty,"offline_metadata":metadata,"coverage":coverage(&m),"verification":check_level(true)}))
+ Ok(json!({"status":"created","snapshot":dest,"origin_repo":m.origin_repo,"state_digest":state_digest,"bundle_bytes":bundle_bytes,"bundle_hash":bundle_hash,"dirty_evidence":dirty,"offline_metadata":metadata,"coverage":coverage(&m),"verification":check_level(true)}))
 }
 pub fn list(store:&Path)->Result<Value>{
  let store=private_dir(store)?;let mut items=vec![];
  for e in fs::read_dir(store)?{let e=e?;if items.len()>=1000{bail!("snapshot listing exceeds 1000 entries")}if !valid_hash(&e.file_name().to_string_lossy())||!e.file_type()?.is_dir(){continue}
-  if let Ok(m)=manifest(&e.path()){items.push(json!({"snapshot":e.path(),"repo_name":m.repo_name,"created_at":m.created_at,"state_digest":m.state_digest,"bundle_bytes":m.bundle_bytes,"refs_count":m.state.refs.len(),"head":m.state.symbolic_head,"verified":false,"dirty_evidence":m.dirty_evidence,"offline_metadata":m.offline_metadata,"coverage":coverage(&m)}));}
+  if let Ok(m)=manifest(&e.path()){items.push(json!({"snapshot":e.path(),"repo_name":m.repo_name,"origin_repo":m.origin_repo,"created_at":m.created_at,"state_digest":m.state_digest,"bundle_bytes":m.bundle_bytes,"refs_count":m.state.refs.len(),"head":m.state.symbolic_head,"verified":false,"dirty_evidence":m.dirty_evidence,"offline_metadata":m.offline_metadata,"coverage":coverage(&m)}));}
  }
  items.sort_by_key(|v|std::cmp::Reverse(v["created_at"].as_u64()));
  Ok(json!(items))
@@ -194,7 +226,7 @@ pub fn verify(dir:&Path)->Result<Value>{
  let dir=private_dir(dir)?;let m=manifest(&dir)?;check_bundle(&dir,&m)?;
  // Verification is deliberately independent of source repo.
  let parent=dir.parent().context("snapshot parent missing")?;let stage=Staging::new(parent)?;init_verify(&dir,&m,&stage.0)?;restore_checked(&dir,&m,&stage.0)?;
- Ok(json!({"status":"verified","state_digest":m.state_digest,"bundle_hash":m.bundle_hash,"bundle_bytes":m.bundle_bytes,"refs_count":m.state.refs.len(),"coverage":coverage(&m),"verification":check_level(true)}))
+ Ok(json!({"status":"verified","origin_repo":m.origin_repo,"state_digest":m.state_digest,"bundle_hash":m.bundle_hash,"bundle_bytes":m.bundle_bytes,"refs_count":m.state.refs.len(),"coverage":coverage(&m),"verification":check_level(true)}))
 }
 // Materialize only in a private temporary repository. 'git bundle verify'
 // checks headers/prerequisites, not the pack data; clone and fsck are needed
@@ -224,28 +256,58 @@ pub fn restore(dir:&Path,dest:&Path)->Result<Value>{
  Ok(json!({"status":"restored","kind":"bare-mirror","destination":dest,"state_digest":m.state_digest,"refs_count":m.state.refs.len(),"coverage":coverage(&m),"verification":check_level(true)}))
 }
 
-/// Explicit local receipt relation, no remote URL/credentials inspected.
-/// Name match alone cannot establish that a local repository is the remote.
-pub(crate) fn linked_receipt(dir:&Path,slug:&str)->Result<Value>{
- let dir=private_dir(dir)?;let m=manifest(&dir)?;
- let expected=slug.rsplit('/').next().context("invalid repository slug")?;
- if !m.repo_name.trim_end_matches(".git").eq_ignore_ascii_case(expected){bail!("local bundle repository name does not match selected GitHub repo")}
- check_bundle(&dir,&m)?;
- Ok(json!({"relationship":"user_selected_local_bundle_name_match","remote_identity_verified":false,"state_digest":m.state_digest,"bundle_hash":m.bundle_hash,"created_at":m.created_at,"local_bundle_repo_id":m.repo_id,"refs_count":m.state.refs.len(),"bundle_bytes":m.bundle_bytes}))
+/// An explicit local-config association only, never remote attestation.
+/// Legacy schema-1 remains readable/restoreable but cannot be newly linked.
+fn require_origin<'a>(m:&'a Manifest,slug:&str)->Result<&'a str>{
+ let expected=normalize_repo_slug(slug).context("invalid GitHub repository slug")?;
+ let actual=m.origin_repo.as_deref().context("local backup has no safe recorded GitHub origin; create a new backup from the original checkout with a canonical github.com origin")?;
+ if actual!=expected{bail!("local backup origin does not match the selected GitHub owner/repository")}
+ Ok(actual)
 }
-
+pub(crate) fn linked_receipt(dir:&Path,slug:&str)->Result<Value>{
+ let dir=private_dir(dir)?;let m=manifest(&dir)?;let origin=require_origin(&m,slug)?;
+ check_bundle(&dir,&m)?;
+ Ok(json!({"relationship":"user_selected_local_git_config_origin_match","origin_repo":origin,"remote_identity_verified":false,"state_digest":m.state_digest,"bundle_hash":m.bundle_hash,"created_at":m.created_at,"local_bundle_repo_id":m.repo_id,"refs_count":m.state.refs.len(),"bundle_bytes":m.bundle_bytes}))
+}
 pub(crate) fn portable_receipt(dir:&Path,slug:&str)->Result<(Value,Vec<Value>)>{
- let dir=private_dir(dir)?;let m=manifest(&dir)?;
- let expected=slug.rsplit('/').next().context("invalid repository slug")?;
- if !m.repo_name.trim_end_matches(".git").eq_ignore_ascii_case(expected){bail!("local bundle name does not match selected repository")}
+ let dir=private_dir(dir)?;let m=manifest(&dir)?;let origin=require_origin(&m,slug)?;
  check_bundle(&dir,&m)?;
  let refs=m.state.refs.iter().map(|(name,id)|json!({"name":name,"object_id":id,"symbolic_target":m.state.symrefs.get(name)})).collect();
- Ok((json!({"state_digest":m.state_digest,"bundle_hash":m.bundle_hash,"created_at":m.created_at,"refs_count":m.state.refs.len(),"bundle_bytes":m.bundle_bytes,"remote_identity_verified":false}),refs))
+ Ok((json!({"relationship":"user_selected_local_git_config_origin_match","origin_repo":origin,"state_digest":m.state_digest,"bundle_hash":m.bundle_hash,"created_at":m.created_at,"refs_count":m.state.refs.len(),"bundle_bytes":m.bundle_bytes,"remote_identity_verified":false}),refs))
 }
 
 // These tests use disposable local repositories only. No account or network.
 #[cfg(test)]mod tests{
  use super::*;
+ #[test]fn canonical_origin_links_checkout_not_basename_and_legacy_remains_readable(){
+  let temp=Staging::new(&std::env::temp_dir()).unwrap();
+  let repo=temp.0.join("arbitrary-checkout-name");fs::create_dir(&repo).unwrap();
+  git(Some(&repo),&["init","-b","main"],false).unwrap();
+  git(Some(&repo),&["config","user.name","Fixture"],false).unwrap();
+  git(Some(&repo),&["config","user.email","fixture@example.invalid"],false).unwrap();
+  git(Some(&repo),&["commit","--allow-empty","-m","fixture"],false).unwrap();
+  let store=temp.0.join("backups");let old=create(&repo,&store,None).unwrap();
+  let original=Path::new(old["snapshot"].as_str().unwrap());let mut old_manifest=manifest(original).unwrap();
+  // Reconstruct genuine legacy path/manifest only in the synthetic fixture.
+  let legacy_name=blake3::hash(format!("{}:{}",old_manifest.repo_id,old_manifest.state_digest).as_bytes()).to_hex().to_string();
+  let legacy_path=store.join(legacy_name);fs::rename(original,&legacy_path).unwrap();let old_path=legacy_path.as_path();
+  old_manifest.schema=1;fs::write(old_path.join("manifest.json"),serde_json::to_vec(&old_manifest).unwrap()).unwrap();
+  let old_bytes=fs::read(old_path.join("manifest.json")).unwrap();
+  assert!(verify(old_path).is_ok());assert!(linked_receipt(old_path,"fixture/arbitrary-checkout-name").is_err());
+  git(Some(&repo),&["config","--local","remote.origin.url","https://github.com/Fixture/RealRepo.git"],false).unwrap();
+  let new=create(&repo,&store,None).unwrap();let path=Path::new(new["snapshot"].as_str().unwrap());
+  assert_ne!(path,old_path);assert_eq!(new["origin_repo"],"fixture/realrepo");
+  assert_eq!(fs::read(old_path.join("manifest.json")).unwrap(),old_bytes);
+  let receipt=linked_receipt(path,"FIXTURE/RealRepo").unwrap();
+  assert_eq!(receipt["remote_identity_verified"],false);assert_eq!(receipt["origin_repo"],"fixture/realrepo");
+  assert!(linked_receipt(path,"other/realrepo").is_err());assert!(portable_receipt(path,"fixture/other").is_err());
+  assert!(portable_receipt(path,"fixture/realrepo").is_ok());
+  assert_eq!(create(&repo,&store,None).unwrap()["status"],"unchanged");
+  for valid in ["git@github.com:Fixture/RealRepo.git","ssh://git@github.com/Fixture/RealRepo.git","ssh://github.com/Fixture/RealRepo"]{assert_eq!(origin_slug(valid).as_deref(),Some("fixture/realrepo"))}
+  for invalid in ["https://user:token@github.com/Fixture/RealRepo.git","https://github.com.evil.invalid/Fixture/RealRepo","https://github.com/Fixture/RealRepo?token=x","https://github.com/Fixture/RealRepo#fragment","ssh://user@github.com/Fixture/RealRepo","https://github.com:443/Fixture/RealRepo","https://github.com/Fixture/RealRepo/extra","https://github.com/Fixture/ghp_secret"]{assert!(origin_slug(invalid).is_none())}
+  git(Some(&repo),&["config","--add","remote.origin.url","git@github.com:another/repo"],false).unwrap();
+  assert_eq!(local_origin(&repo).unwrap(),None);assert_eq!(create(&repo,&store,None).unwrap()["origin_repo"],Value::Null);
+ }
  #[test]fn verifies_pack_not_only_its_rehashed_header(){
   let temp=Staging::new(&std::env::temp_dir()).unwrap();
   let repo=temp.0.join("repo");fs::create_dir(&repo).unwrap();

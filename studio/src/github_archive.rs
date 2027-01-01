@@ -307,5 +307,5 @@ pub fn inspect(dir:&Path,key:&str)->Result<Value>{
 }
 pub(crate) fn linked_local_receipt(dir:&Path,slug:&str)->Result<Option<Value>>{
  let m=manifest(dir)?;if !m.repo.eq_ignore_ascii_case(slug){bail!("archive belongs to a different repo")}
- Ok(m.local_bundle.map(|r|json!({"state_digest":r["state_digest"],"bundle_hash":r["bundle_hash"],"created_at":r["created_at"],"refs_count":r["refs_count"],"bundle_bytes":r["bundle_bytes"],"remote_identity_verified":false,"receipt_only":true})))
+ Ok(m.local_bundle.map(|r|{let configured=r["relationship"]=="user_selected_local_git_config_origin_match"&&r["origin_repo"].as_str().is_some_and(|s|s.eq_ignore_ascii_case(slug));json!({"relationship":if configured{"user_selected_local_git_config_origin_match"}else{"legacy_or_unknown_local_bundle_relationship"},"origin_repo":if configured{Some(slug.to_ascii_lowercase())}else{None},"state_digest":r["state_digest"],"bundle_hash":r["bundle_hash"],"created_at":r["created_at"],"refs_count":r["refs_count"],"bundle_bytes":r["bundle_bytes"],"remote_identity_verified":false,"receipt_only":true})}))
 }

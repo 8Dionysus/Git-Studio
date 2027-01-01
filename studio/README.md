@@ -182,8 +182,19 @@ digest excludes observation time and ETags but includes endpoint completeness,
 limits and explicitly linked bundle receipt. Unchanged digest reuses verified
 private snapshot; changed data produces a new snapshot. Separate metadata and
 manifest hashes, fsync and no-replace staged publication; no asset downloads.
-Local bundle association requires explicit selection and matching name,
-records exact state/bundle digest but **does not prove remote identity**.
+Local bundle association requires explicit selection and a matching normalized
+`owner/repository` from direct local Git config `remote.origin.url`. Only
+canonical github.com HTTPS or SSH (fixed git user) forms are accepted;
+credentials, noncanonical URLs, rewrites, includes, multiple URLs and suffixes
+such as query/fragment are not used. The raw URL is never saved or printed.
+The receipt records state/bundle digest and local origin but **does not prove
+remote identity**. No network access is needed to determine the local origin.
+Legacy schema-1 bundles remain readable, verifiable and restorable, but cannot
+be newly linked by basename. Run backup-create again from the original
+checkout with a valid origin; schema-2 uses a new snapshot ID (including the
+origin slug), produces a new independently verified bundle, and never changes
+the old bundle or manifest. Missing/unsafe origin still permits a local-only
+backup; it cannot establish a GitHub link.
 
 ### Portable v1 exchange, Fedora → Android
 
@@ -209,8 +220,10 @@ Schema git-studio.portable/1:
 - releases [{tag,name,published,draft,prerelease,assets:[{name,size,downloads}]}];
   refs [{name,object_id,symbolic_target}]; backup {git_bundle,github_metadata,
   coverage[]}. Backup subdocuments may be null.
-- Local bundle explicit name match is not remote identity. A linked receipt
-  without local bundle selection shows receipt-only and refs unknown.
+- Local origin association is not remote attestation. Old archive receipts
+  using a basename remain readable and are explicitly marked legacy/unknown
+  relationship in portable exports. A linked receipt without local bundle
+  selection shows receipt-only and refs unknown.
 - Synthetic fixture: fixtures/git-studio-portable-v1.json. Android consumer
   should accept absent optional fields as unknown and unknown enum values
   conservatively; do not infer empty data from missing coverage.

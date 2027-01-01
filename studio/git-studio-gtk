@@ -104,9 +104,9 @@ class Window(Gtk.ApplicationWindow):
         if self.source in ("backups","github_archives"):
             q=self.search.get_text().casefold()
             for entry in data:
-                if q not in entry["repo_name"].casefold():continue
+                if q not in (entry["repo_name"]+" "+(entry.get("origin_repo") or "")).casefold():continue
                 row=Gtk.ListBoxRow();row.entry=entry;box=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=4);box.set_margin_top(10);box.set_margin_bottom(10);box.set_margin_start(12);box.set_margin_end(12)
-                box.append(label(entry["repo_name"],"heading"));box.append(label(datetime.datetime.fromtimestamp(entry["created_at"]).strftime("%d.%m %H:%M")+(f" · {entry['refs_count']} refs · {entry['bundle_bytes']/1024:.1f} КиБ" if self.source=="backups" else f" · {entry['endpoint_count']} endpoints · {entry['metadata_bytes']/1024:.1f} КиБ · "+("полный в пределах выбора" if entry["complete"] else "частичный")),"dim-label"));row.set_child(box);self.lst.append(row)
+                box.append(label(entry.get("origin_repo") or entry["repo_name"],"heading"));box.append(label(datetime.datetime.fromtimestamp(entry["created_at"]).strftime("%d.%m %H:%M")+(f" · {entry['refs_count']} refs · {entry['bundle_bytes']/1024:.1f} КиБ" if self.source=="backups" else f" · {entry['endpoint_count']} endpoints · {entry['metadata_bytes']/1024:.1f} КиБ · "+("полный в пределах выбора" if entry["complete"] else "частичный")),"dim-label"));row.set_child(box);self.lst.append(row)
             return
         if self.source=="profile":
             self.detail.append(label(data.get("name") or data.get("login") or "Профиль","title-1"))
@@ -138,7 +138,7 @@ class Window(Gtk.ApplicationWindow):
             if not r.get("private"):
                 archive=Gtk.Button(label="Архивировать состояние GitHub…");archive.connect("clicked",lambda *_:self.create_github_archive(r));self.detail.append(archive)
                 ci=Gtk.Button(label="Архив GitHub + метаданные CI…");ci.connect("clicked",lambda *_:self.create_github_archive(r,include_ci=True));self.detail.append(ci)
-                linked=Gtk.Button(label="Архив GitHub + выбранный локальный bundle…");linked.connect("clicked",lambda *_:self.choose_folder("Выберите папку локального снимка с таким же именем репозитория (связь не проверяется удалённо)",lambda p:self.create_github_archive(r,p)));self.detail.append(linked)
+                linked=Gtk.Button(label="Архив GitHub + выбранный локальный bundle…");linked.connect("clicked",lambda *_:self.choose_folder("Выберите локальный снимок с совпадающим GitHub origin (владелец/репозиторий; не удалённое подтверждение)",lambda p:self.create_github_archive(r,p)));self.detail.append(linked)
                 self.detail.append(label("Метаданные репозитория, issues/PR/comments/reviews, releases и assets metadata. Не скачивает бинарные assets и не выполняет удалённых изменений.","dim-label"))
             else:self.detail.append(label("Приватный архив только с явным --allow-private в CLI.","dim-label"))
             self.releases_box=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=8);self.detail.append(self.releases_box)
@@ -170,7 +170,8 @@ class Window(Gtk.ApplicationWindow):
             self.doc={"data":data};self.status.set_text(f"{len(data)} резервных копий · метаданные офлайн · содержимое проверяется отдельно");self.render()
         self.async_call(("backup-list",self.backup_store),done)
     def backup_details(self,r):
-        self.detail.append(label(r["repo_name"],"title-1"))
+        self.detail.append(label(r.get("origin_repo") or r["repo_name"],"title-1"))
+        self.detail.append(label("Локальная папка: "+r["repo_name"]+" · "+("origin из Git config, не подтверждён удалённо" if r.get("origin_repo") else "нет безопасного сохранённого origin"),"dim-label"))
         self.detail.append(label("Состояние "+r["state_digest"][:16],"dim-label"))
         self.detail.append(label(f"{r['refs_count']} refs · {r['bundle_bytes']/1024:.1f} КиБ"))
         dirty=r.get("dirty_evidence") or {}
