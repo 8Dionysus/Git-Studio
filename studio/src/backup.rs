@@ -48,6 +48,28 @@ fn read_state(repo:&Path)->Result<State>{
  Ok(State{object_format,head,symbolic_head,refs,symrefs})
 }
 fn digest(s:&State)->Result<String>{Ok(blake3::hash(&serde_json::to_vec(s)?).to_hex().to_string())}
+// Legacy schema-1 manifests remain readable, but malformed state cannot be
+// supplied to git symbolic-ref/update-ref (even when someone rehashes it).
+fn validate_state(s:&State)->Result<()>{
+ let len=match s.object_format.as_str(){"sha1"=>40,"sha256"=>64,_=>bail!("unsupported Git object format")};
+ if !valid_oid(&s.head,len)||s.refs.is_empty()||s.refs.len()>MAX_REFS{bail!("invalid backup state")}
+ let reference=|name:&str|name.starts_with("refs/")&&name.len()<=1024;
+ for (name,id) in &s.refs{if !reference(name)||!valid_oid(id,len){bail!("invalid backup ref")}}
+ if let Some(h)=&s.symbolic_head{if s.refs.get(h)!=Some(&s.head){bail!("invalid symbolic HEAD")}}
+ for (name,target) in &s.symrefs{
+  if !reference(name)||!reference(target)||!s.refs.contains_key(name)||s.refs.get(name)!=s.refs.get(target){bail!("invalid symbolic ref relationship")}
+ }
+ Ok(())
+}
+fn coverage(m:&Manifest)->Value{
+ json!({"included":["committed objects reachable from recorded refs and HEAD","recorded refs, symbolic refs and HEAD"],
+        "excluded":["working tree and index changes","untracked files","reflog-only and unreachable objects","external Git LFS objects","submodule object databases","local configuration and hooks","GitHub API content and remote identity"],
+        "dirty_evidence":m.dirty_evidence})
+}
+fn check_level(restored:bool)->Value{
+ json!({"bundle_hash":true,"bundle_refs":true,"isolated_restore":restored,"git_fsck":restored,
+        "scope":"local committed Git state only"})
+}
 fn valid_hash(v:&str)->bool{v.len()==64&&v.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))}
 fn file_hash(p:&Path,limit:u64)->Result<(String,u64)>{
  let mut f=File::from(rustix::fs::open(p,rustix::fs::OFlags::RDONLY|rustix::fs::OFlags::NOFOLLOW|rustix::fs::OFlags::NONBLOCK|rustix::fs::OFlags::CLOEXEC,rustix::fs::Mode::empty())?);
@@ -87,6 +109,7 @@ fn manifest(dir:&Path)->Result<Manifest>{
  let mut data=vec![];(&mut f).take(MANIFEST_LIMIT+1).read_to_end(&mut data)?;if data.len()>MANIFEST_LIMIT as usize{bail!("oversized manifest")}
  let m:Manifest=serde_json::from_slice(&data)?;
  if m.schema!=1||m.kind!="git-bundle-full"||!valid_hash(&m.repo_id)||!valid_hash(&m.state_digest)||!valid_hash(&m.bundle_hash)||digest(&m.state)?!=m.state_digest||m.bundle_bytes>MAX_BUNDLE||m.state.refs.len()>MAX_REFS{bail!("invalid backup manifest")}
+ validate_state(&m.state)?;
  Ok(m)
 }
 fn check_bundle(dir:&Path,m:&Manifest)->Result<()>{
@@ -95,8 +118,8 @@ fn check_bundle(dir:&Path,m:&Manifest)->Result<()>{
  let p=bundle_path(dir);let s=p.to_str().context("non UTF-8 bundle path")?;
  let text=git(None,&["bundle","list-heads",s],false)?;
  let mut values=BTreeMap::new();
- for l in text.lines(){let (oid,r)=l.split_once(' ').context("invalid bundle ref")?;values.insert(r.to_owned(),oid.to_owned());}
- if values.remove("HEAD").is_some_and(|x|x!=m.state.head){bail!("bundle HEAD differs")}
+ for l in text.lines(){let (oid,r)=l.split_once(' ').context("invalid bundle ref")?;if values.insert(r.to_owned(),oid.to_owned()).is_some(){bail!("duplicate bundle ref")}}
+ if values.remove("HEAD").as_ref()!=Some(&m.state.head){bail!("missing or mismatched bundle HEAD")}
  if values!=m.state.refs{bail!("bundle refs differ from manifest")}
  Ok(())
 }
@@ -144,7 +167,7 @@ pub fn create(repo:&Path,store:&Path,metadata:Option<Value>)->Result<Value>{
  let dest=store.join(&snapshot_id);
  if fs::symlink_metadata(&dest).is_ok(){
   let m=manifest(&dest)?;if m.repo_id!=repo_id||m.state!=state{bail!("existing backup identity mismatch")}check_bundle(&dest,&m)?;
-  return Ok(json!({"status":"unchanged","snapshot":dest,"state_digest":state_digest,"bundle_bytes":m.bundle_bytes,"bundle_hash":m.bundle_hash,"dirty_evidence":dirty,"snapshot_dirty_evidence":m.dirty_evidence,"offline_metadata":m.offline_metadata}))
+  return Ok(json!({"status":"unchanged","snapshot":dest,"state_digest":state_digest,"bundle_bytes":m.bundle_bytes,"bundle_hash":m.bundle_hash,"dirty_evidence":dirty,"snapshot_dirty_evidence":m.dirty_evidence,"offline_metadata":m.offline_metadata,"coverage":coverage(&m),"verification":check_level(false)}))
  }
  let stage=Staging::new(&store)?;let snapshot=stage.0.join("snapshot");new_private(&snapshot)?;
  let bundle=bundle_path(&snapshot);let b=bundle.to_str().context("non UTF-8 path")?;
@@ -153,16 +176,16 @@ pub fn create(repo:&Path,store:&Path,metadata:Option<Value>)->Result<Value>{
  if read_state(&repo)?!=state{bail!("repository refs changed during backup; retry")}
  let (bundle_hash,bundle_bytes)=file_hash(&bundle,MAX_BUNDLE)?;
  let m=Manifest{schema:1,kind:"git-bundle-full".into(),repo_id,repo_name:repo.file_name().unwrap_or_default().to_string_lossy().into(),created_at:super::now(),state,state_digest:state_digest.clone(),bundle_hash:bundle_hash.clone(),bundle_bytes,dirty_evidence:dirty.clone(),offline_metadata:metadata.clone()};
- check_bundle(&snapshot,&m)?;init_verify(&snapshot,&m,&stage.0)?;
+ check_bundle(&snapshot,&m)?;init_verify(&snapshot,&m,&stage.0)?;restore_checked(&snapshot,&m,&stage.0)?;
  let mut f=fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(snapshot.join("manifest.json"))?;f.write_all(&serde_json::to_vec_pretty(&m)?)?;f.sync_all()?;
  File::open(&bundle)?.sync_all()?;File::open(&snapshot)?.sync_all()?;
  publish(&snapshot,&dest)?;
- Ok(json!({"status":"created","snapshot":dest,"state_digest":state_digest,"bundle_bytes":bundle_bytes,"bundle_hash":bundle_hash,"dirty_evidence":dirty,"offline_metadata":metadata}))
+ Ok(json!({"status":"created","snapshot":dest,"state_digest":state_digest,"bundle_bytes":bundle_bytes,"bundle_hash":bundle_hash,"dirty_evidence":dirty,"offline_metadata":metadata,"coverage":coverage(&m),"verification":check_level(true)}))
 }
 pub fn list(store:&Path)->Result<Value>{
  let store=private_dir(store)?;let mut items=vec![];
  for e in fs::read_dir(store)?{let e=e?;if items.len()>=1000{bail!("snapshot listing exceeds 1000 entries")}if !valid_hash(&e.file_name().to_string_lossy())||!e.file_type()?.is_dir(){continue}
-  if let Ok(m)=manifest(&e.path()){items.push(json!({"snapshot":e.path(),"repo_name":m.repo_name,"created_at":m.created_at,"state_digest":m.state_digest,"bundle_bytes":m.bundle_bytes,"refs_count":m.state.refs.len(),"head":m.state.symbolic_head,"verified":false,"dirty_evidence":m.dirty_evidence,"offline_metadata":m.offline_metadata}));}
+  if let Ok(m)=manifest(&e.path()){items.push(json!({"snapshot":e.path(),"repo_name":m.repo_name,"created_at":m.created_at,"state_digest":m.state_digest,"bundle_bytes":m.bundle_bytes,"refs_count":m.state.refs.len(),"head":m.state.symbolic_head,"verified":false,"dirty_evidence":m.dirty_evidence,"offline_metadata":m.offline_metadata,"coverage":coverage(&m)}));}
  }
  items.sort_by_key(|v|std::cmp::Reverse(v["created_at"].as_u64()));
  Ok(json!(items))
@@ -170,15 +193,14 @@ pub fn list(store:&Path)->Result<Value>{
 pub fn verify(dir:&Path)->Result<Value>{
  let dir=private_dir(dir)?;let m=manifest(&dir)?;check_bundle(&dir,&m)?;
  // Verification is deliberately independent of source repo.
- let parent=dir.parent().context("snapshot parent missing")?;let stage=Staging::new(parent)?;init_verify(&dir,&m,&stage.0)?;
- Ok(json!({"status":"verified","state_digest":m.state_digest,"bundle_hash":m.bundle_hash,"bundle_bytes":m.bundle_bytes,"refs_count":m.state.refs.len()}))
+ let parent=dir.parent().context("snapshot parent missing")?;let stage=Staging::new(parent)?;init_verify(&dir,&m,&stage.0)?;restore_checked(&dir,&m,&stage.0)?;
+ Ok(json!({"status":"verified","state_digest":m.state_digest,"bundle_hash":m.bundle_hash,"bundle_bytes":m.bundle_bytes,"refs_count":m.state.refs.len(),"coverage":coverage(&m),"verification":check_level(true)}))
 }
-pub fn restore(dir:&Path,dest:&Path)->Result<Value>{
- let dir=private_dir(dir)?;let m=manifest(&dir)?;check_bundle(&dir,&m)?;
- let dest=resolve_new(dest)?;if dest.starts_with(&dir){bail!("restore must be outside snapshot")}
- let parent=dest.parent().context("missing parent")?;ensure_external_destination(parent)?;let stage=Staging::new(parent)?;
- init_verify(&dir,&m,&stage.0)?;
- let restored=stage.0.join("restore.git");let r=restored.to_str().context("non UTF-8 path")?;
+// Materialize only in a private temporary repository. 'git bundle verify'
+// checks headers/prerequisites, not the pack data; clone and fsck are needed
+// before treating a snapshot as independently restorable.
+fn restore_checked(dir:&Path,m:&Manifest,temp:&Path)->Result<PathBuf>{
+ let restored=temp.join("restore.git");let r=restored.to_str().context("non UTF-8 path")?;
  let bundle=bundle_path(&dir);let b=bundle.to_str().context("non UTF-8 path")?;
  git(None,&["clone","--mirror","--no-local","--no-hardlinks","--",b,r],true)?;
  // Remove only the local transport configuration, not refs/remotes; no network.
@@ -189,8 +211,17 @@ pub fn restore(dir:&Path,dest:&Path)->Result<Value>{
  git(Some(&restored),&["fsck","--full","--no-dangling"],false)?;
  fs::set_permissions(&restored,fs::Permissions::from_mode(0o700))?;
  File::open(&restored)?.sync_all()?;
+ check_bundle(dir,m)?;
+ Ok(restored)
+}
+pub fn restore(dir:&Path,dest:&Path)->Result<Value>{
+ let dir=private_dir(dir)?;let m=manifest(&dir)?;check_bundle(&dir,&m)?;
+ let dest=resolve_new(dest)?;if dest.starts_with(&dir){bail!("restore must be outside snapshot")}
+ let parent=dest.parent().context("missing parent")?;ensure_external_destination(parent)?;let stage=Staging::new(parent)?;
+ init_verify(&dir,&m,&stage.0)?;
+ let restored=restore_checked(&dir,&m,&stage.0)?;
  publish(&restored,&dest)?;
- Ok(json!({"status":"restored","kind":"bare-mirror","destination":dest,"state_digest":m.state_digest,"refs_count":m.state.refs.len()}))
+ Ok(json!({"status":"restored","kind":"bare-mirror","destination":dest,"state_digest":m.state_digest,"refs_count":m.state.refs.len(),"coverage":coverage(&m),"verification":check_level(true)}))
 }
 
 /// Explicit local receipt relation, no remote URL/credentials inspected.
@@ -210,4 +241,36 @@ pub(crate) fn portable_receipt(dir:&Path,slug:&str)->Result<(Value,Vec<Value>)>{
  check_bundle(&dir,&m)?;
  let refs=m.state.refs.iter().map(|(name,id)|json!({"name":name,"object_id":id,"symbolic_target":m.state.symrefs.get(name)})).collect();
  Ok((json!({"state_digest":m.state_digest,"bundle_hash":m.bundle_hash,"created_at":m.created_at,"refs_count":m.state.refs.len(),"bundle_bytes":m.bundle_bytes,"remote_identity_verified":false}),refs))
+}
+
+// These tests use disposable local repositories only. No account or network.
+#[cfg(test)]mod tests{
+ use super::*;
+ #[test]fn verifies_pack_not_only_its_rehashed_header(){
+  let temp=Staging::new(&std::env::temp_dir()).unwrap();
+  let repo=temp.0.join("repo");fs::create_dir(&repo).unwrap();
+  git(Some(&repo),&["init","-b","main"],false).unwrap();
+  git(Some(&repo),&["config","user.name","Fixture"],false).unwrap();
+  git(Some(&repo),&["config","user.email","fixture@example.invalid"],false).unwrap();
+  fs::write(repo.join("file"),"test content").unwrap();
+  git(Some(&repo),&["add","file"],false).unwrap();
+  git(Some(&repo),&["commit","-m","fixture"],false).unwrap();
+  let store=temp.0.join("backups");let a=create(&repo,&store,None).unwrap();
+  let p=Path::new(a["snapshot"].as_str().unwrap());let mut m=manifest(p).unwrap();
+  assert_eq!(verify(p).unwrap()["verification"]["git_fsck"],true);
+  let b=bundle_path(p);let mut bytes=fs::read(&b).unwrap();
+  *bytes.last_mut().unwrap()^=1;fs::write(&b,&bytes).unwrap();
+  // Recompute BLAKE3, as a damaged archive/export might carry a fresh hash.
+  // Its Git pack checksum/object graph remains wrong. Header-only verification
+  // really does pass here (negative control for the former implementation).
+  m.bundle_hash=file_hash(&b,MAX_BUNDLE).unwrap().0;
+  fs::write(p.join("manifest.json"),serde_json::to_vec_pretty(&m).unwrap()).unwrap();
+  check_bundle(p,&m).unwrap();
+  let old_check=Staging::new(&temp.0).unwrap();
+  init_verify(p,&m,&old_check.0).unwrap();
+  assert!(verify(p).is_err());
+  let dest=temp.0.join("bad-restore");assert!(restore(p,&dest).is_err());assert!(!dest.exists());
+  // Bad pack must not leave staging residue in the store.
+  assert_eq!(fs::read_dir(store).unwrap().count(),1);
+ }
 }

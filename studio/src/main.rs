@@ -94,7 +94,7 @@ fn main()->Result<()>{
     let metrics=abyss_metrics::Metrics::default();let start=Instant::now();
     let output=match a.first().map(String::as_str){
         Some("export-portable")=>{let slug=a.get(1).context("export-portable OWNER/REPO NEW_FILE")?;let dest=Path::new(a.get(2).context("export-portable OWNER/REPO NEW_FILE")?);let option=|k|a.iter().position(|x|x==k).and_then(|i|a.get(i+1)).map(Path::new);portable::export(&base,slug,dest,a.iter().any(|x|x=="--profile"),a.iter().any(|x|x=="--allow-private"),option("--archive"),option("--bundle"))?},
-        Some("github-archive")=>{let slug=a.get(1).context("github-archive OWNER/REPO PRIVATE_STORE")?;let store=Path::new(a.get(2).context("github-archive OWNER/REPO PRIVATE_STORE")?);let bundle=a.iter().position(|x|x=="--bundle").and_then(|i|a.get(i+1)).map(Path::new);github_archive::create(slug,store,a.iter().any(|x|x=="--allow-private"),bundle)?},
+        Some("github-archive")=>{let slug=a.get(1).context("github-archive OWNER/REPO PRIVATE_STORE")?;let store=Path::new(a.get(2).context("github-archive OWNER/REPO PRIVATE_STORE")?);let bundle=a.iter().position(|x|x=="--bundle").and_then(|i|a.get(i+1)).map(Path::new);github_archive::create(slug,store,a.iter().any(|x|x=="--allow-private"),bundle,a.iter().any(|x|x=="--include-ci"))?},
         Some("github-archive-list")=>github_archive::list(Path::new(a.get(1).context("github-archive-list PRIVATE_STORE")?))?,
         Some("github-archive-inspect")=>github_archive::inspect(Path::new(a.get(1).context("github-archive-inspect SNAPSHOT --keys|KEY")?),a.get(2).context("github-archive-inspect SNAPSHOT --keys|KEY")?)?,
         Some("github-archive-verify")=>github_archive::verify(Path::new(a.get(1).context("github-archive-verify SNAPSHOT")?))?,
@@ -117,7 +117,7 @@ fn main()->Result<()>{
             if !no_cache{save(&base,&key,&d)?}json!(d)
         },
         Some("self-test")=>{if !slug("owner/repo")||slug("../repo")||slug("owner/repo?")||slug("a/b/c"){bail!("bad slug validation")}json!({"ok":true})},
-        _=>return Err(anyhow!("Git Studio 0.3 — github-archive OWNER/REPO PRIVATE_STORE [--allow-private] [--bundle SNAPSHOT] | github-archive-list STORE | github-archive-verify SNAPSHOT | backup-create REPO PRIVATE_STORE | backup-list PRIVATE_STORE | backup-verify SNAPSHOT | backup-restore SNAPSHOT NEW_DEST | cached KEY | refresh local ROOT... | refresh github | refresh profile | refresh releases OWNER/REPO | snapshot KEY | metrics; --no-cache disables storage on refresh"))
+        _=>return Err(anyhow!("Git Studio 0.3.1 — github-archive OWNER/REPO PRIVATE_STORE [--allow-private] [--bundle SNAPSHOT] [--include-ci] | github-archive-list STORE | github-archive-verify SNAPSHOT | backup-create REPO PRIVATE_STORE | backup-list PRIVATE_STORE | backup-verify SNAPSHOT | backup-restore SNAPSHOT NEW_DEST | cached KEY | refresh local ROOT... | refresh github | refresh profile | refresh releases OWNER/REPO | snapshot KEY | metrics; --no-cache disables storage on refresh"))
     };
     metrics.observe("command",start.elapsed());println!("{}",serde_json::to_string(&output)?);Ok(())
 }

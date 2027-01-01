@@ -95,3 +95,26 @@ rotation/expiry, bounded pagination, selected private/public coverage, failure
 preservation and Android Keystore ciphertext tamper detection. It never calls
 GitHub or uses a real account. Real login requires a registered App and user's
 browser authorization.
+
+
+## 0.3 — Device-code recovery
+
+Copy the one-time code with the explicit Copy button (marked sensitive) and
+open github.com in the system browser. Temporary network/poll timeout and
+HTTP 5xx failures now retain the current code and retry with backoff respecting
+Retry-After; polling remains foreground-only and stops at expiry. Terminal
+OAuth denial, expiry, TLS/identity and authorization errors still require a
+fresh sign-in. The added synthetic timeout/503/pending test is in debug
+instrumentation. A separate JVM test runs the compiled production poll
+logic for timeout, 503 Retry-After, bounded backoff, TLS/permission refusal
+and expiry, via `scripts/verify-android-source.sh` from the repo root after the
+release Kotlin compilation. No real account or phone is accessed by these tests.
+
+Physical acceptance checklist (requires owner): install the update using the
+same signer, open GitHub, click Sign in, copy the displayed code and open
+official github.com. Choose the intended account (Google SSO if offered by
+GitHub), enter the one-time code and approve only the intended App. Return
+to Git Studio; confirm the profile and selected installations, refresh,
+disconnect network and verify cached catalog, then reconnect and refresh.
+Never send passwords or device codes in chat. Offline import remains usable
+without signing in.

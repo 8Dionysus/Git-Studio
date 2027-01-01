@@ -134,4 +134,8 @@
   <string name="gh_install_count">Установок App: %1$d</string>
   <string name="gh_public_only">App ещё не установлен. Только публичные собственные репозитории. Для приватных установите App и выберите репозитории.</string>
   <string name="gh_metadata_only">Только метаданные репозиториев</string>
+  <string name="gh_poll_retry">Нет связи. Текущий код сохранён; повторяем проверку до истечения.</string>
+  <string name="gh_copy_code">Копировать</string>
+  <string name="gh_code_copied">Код устройства скопирован.</string>
+  <string name="gh_code_copy_failed">Не удалось скопировать. Выделите код или введите его вручную.</string>
 </resources>

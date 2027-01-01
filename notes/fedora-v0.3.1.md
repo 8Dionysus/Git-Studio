@@ -1,0 +1,4 @@
+- New backups and explicit verification now perform an isolated bare restore, exact refs/HEAD comparison and git fsck; reject corrupt Git payloads even after a matching BLAKE3 is calculated.
+- Backup receipts explicitly separate reachable committed objects from excluded working changes, external LFS, submodules and GitHub state.
+- Optional read-only Actions workflow/run/job metadata, with bounded coverage and no logs, binary downloads, secrets or remote mutation.
+- Preview: seven Rust tests, synthetic CLI backup/restore and portable export, isolated GTK callback smoke. Real private repository/Actions capture and visual desktop regression remain unverified.

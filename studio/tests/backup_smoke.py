@@ -16,10 +16,13 @@ with tempfile.TemporaryDirectory() as td:
  run("refresh","local",str(src));meta=run("snapshot","local")
  store=root/"backups"
  created=run("backup-create",src,store);snap=pathlib.Path(created["snapshot"]);assert created["status"]=="created"
+ assert created["verification"]["isolated_restore"] and created["verification"]["git_fsck"]
+ assert "external Git LFS objects" in created["coverage"]["excluded"]
  assert created["dirty_evidence"]["tracked_changed"]==1 and created["dirty_evidence"]["untracked_groups"]==1
  assert created["offline_metadata"]["metadata_snapshot_digest"]==meta["hash"]
- assert run("backup-create",src,store)["status"]=="unchanged";assert len(run("backup-list",store))==1
- assert run("backup-verify",snap)["refs_count"]==6
+ unchanged=run("backup-create",src,store);assert unchanged["status"]=="unchanged" and unchanged["verification"]["bundle_hash"] and not unchanged["verification"]["isolated_restore"]
+ assert len(run("backup-list",store))==1
+ verified=run("backup-verify",snap);assert verified["refs_count"]==6 and verified["verification"]["git_fsck"]
  dest=root/"restored.git";assert run("backup-restore",snap,dest)["kind"]=="bare-mirror"
  assert git(dest,"for-each-ref","--format=%(objectname) %(refname) %(symref)")==before
  assert git(dest,"symbolic-ref","HEAD")==head and git(dest,"show","HEAD:file")=="committed"
@@ -30,8 +33,10 @@ with tempfile.TemporaryDirectory() as td:
  # New ref state produces a new independently restorable full bundle.
  git(src,"tag","v2");new=run("backup-create",src,store);assert new["status"]=="created" and new["state_digest"]!=created["state_digest"] and len(run("backup-list",store))==2
  # Detached HEAD state is preserved.
- git(src,"restore","file");git(src,"switch","--detach","feature");det=run("backup-create",src,store);dst=root/"detached.git";run("backup-restore",det["snapshot"],dst);assert git(dst,"rev-parse","HEAD")==git(src,"rev-parse","HEAD")
+ git(src,"restore","file");git(src,"switch","--detach","feature");data.write_text("detached-only commit");git(src,"commit","-am","detached fixture");assert git(src,"for-each-ref","--contains","HEAD")==""
+ det=run("backup-create",src,store);dst=root/"detached.git";run("backup-restore",det["snapshot"],dst);assert git(dst,"rev-parse","HEAD")==git(src,"rev-parse","HEAD")
  assert subprocess.run(["git","-C",str(dst),"symbolic-ref","-q","HEAD"],capture_output=True).returncode==1
+ assert git(dst,"show","HEAD:file")=="detached-only commit"
  # Corrupt only synthetic bundle; verification and restore must refuse.
  b=snap/"repository.bundle";v=bytearray(b.read_bytes());v[-1]^=1;b.write_bytes(v)
  fail("backup-verify",snap);fail("backup-restore",snap,root/"bad.git");assert not (root/"bad.git").exists()

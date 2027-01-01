@@ -23,7 +23,9 @@ jobs:
         with:
           packages: 'platforms;android-37.2 build-tools;37.0.0'
       - name: Unsigned source build
-        run: gradle -p android/телефон --console=plain -Pabi=arm64-v8a assembleRelease lintRelease
+        run: gradle -p android/телефон --console=plain -Pabi=arm64-v8a assembleRelease assembleDebug lintRelease
+      - name: Compiled poll recovery host test
+        run: scripts/verify-android-source.sh
   fedora-source:
     runs-on: ubuntu-latest
     container: fedora:45
@@ -34,3 +36,8 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - name: Locked Rust tests
         run: cargo test --locked --manifest-path studio/Cargo.toml
+      - name: Synthetic CLI backup and portable regression
+        run: |
+          cargo build --locked --release --manifest-path studio/Cargo.toml
+          python3 studio/tests/backup_smoke.py studio/target/release/git-studio
+          python3 studio/tests/portable_smoke.py studio/target/release/git-studio

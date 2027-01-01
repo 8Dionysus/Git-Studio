@@ -134,4 +134,8 @@
   <string name="gh_install_count">App installations: %1$d</string>
   <string name="gh_public_only">No app installation yet. Showing public owned repositories only. Install the app to choose private repositories.</string>
   <string name="gh_metadata_only">Repository metadata only</string>
+  <string name="gh_poll_retry">Network unavailable. Keeping the current code and retrying until expiration.</string>
+  <string name="gh_copy_code">Copy</string>
+  <string name="gh_code_copied">Device code copied.</string>
+  <string name="gh_code_copy_failed">Could not copy. Select the code or enter it manually.</string>
 </resources>

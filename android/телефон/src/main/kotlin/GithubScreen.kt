@@ -1,6 +1,10 @@
 package work.maister.gitstudio
 
 import android.content.Intent
+import android.content.ClipData
+import android.content.ClipDescription
+import android.content.ClipboardManager
+import android.os.PersistableBundle
 import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.*
@@ -107,11 +111,13 @@ import kotlinx.coroutines.*
         life.repeatOnLifecycle(Lifecycle.State.RESUMED){
             try{
                 while(device===d){
-                    if(System.currentTimeMillis()/1000>=d.expiresAt)throw GithubFailure("expired_token")
-                    delay(d.interval*1000)
+                    val remaining=d.expiresAt-System.currentTimeMillis()/1000
+                    if(remaining<=0)throw GithubFailure("expired_token")
+                    delay(minOf(d.nextDelay(),remaining)*1000)
                     when(val p=withContext(Dispatchers.IO){a.poll(d)}){
-                        PollResult.Pending->Unit
-                        is PollResult.Slower->d.interval=p.interval
+                        PollResult.Pending->{if(message==R.string.gh_poll_retry)message=null}
+                        is PollResult.Slower->{d.interval=p.interval;if(message==R.string.gh_poll_retry)message=null}
+                        is PollResult.Retry->{message=R.string.gh_poll_retry}
                         is PollResult.Granted->{
                             // Only a fresh authorization with no previous token is possible in this path.
                             withContext(Dispatchers.IO){currentCoroutineContext().ensureActive();vault.clear();vault.saveTokens(p.tokens)}
@@ -170,7 +176,17 @@ import kotlinx.coroutines.*
                 if(d==null)Button(enabled=!busy,onClick={begin()}){Text(stringResource(R.string.gh_sign_in))}
                 else{
                     Text(stringResource(R.string.gh_device_code),color=t.soft)
-                    SelectionContainer{Text(d.user,fontSize=34.sp,fontWeight=FontWeight.Medium,color=t.accent)}
+                    Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(8.dp)){
+                        SelectionContainer{Text(d.user,fontSize=34.sp,fontWeight=FontWeight.Medium,color=t.accent)}
+                        TextButton(onClick={
+                            try{
+                                val clip=ClipData.newPlainText("GitHub device code",d.user)
+                                clip.description.extras=PersistableBundle().apply{putBoolean(ClipDescription.EXTRA_IS_SENSITIVE,true)}
+                                context.getSystemService(ClipboardManager::class.java).setPrimaryClip(clip)
+                                message=R.string.gh_code_copied
+                            }catch(_:Exception){message=R.string.gh_code_copy_failed}
+                        }){Text(stringResource(R.string.gh_copy_code))}
+                    }
                     Text(stringResource(R.string.gh_device_detail),color=t.soft,fontSize=13.sp)
                     Button(onClick={browser(DEVICE_URI)}){Text(stringResource(R.string.gh_open_browser))}
                     TextButton(onClick={device=null}){Text(stringResource(R.string.gh_cancel))}

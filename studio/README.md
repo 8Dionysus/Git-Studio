@@ -1,4 +1,4 @@
-# Git Studio 0.3.0
+# Git Studio 0.3.1
 
 Local-first repository studio. GTK4 desktop shell with native controls; Rust
 core and SQLite metadata storage. This preview has no remote publication or
@@ -229,3 +229,48 @@ Schema git-studio.portable/1:
   no leaked raw secret extras or local path, no overwrite, private refusal.
 - Prior Git bundle regression test passed; GTK native archive controls and
   offline list/details constructed. No live window presented or app installed.
+
+
+## 0.3.1 — Restorable backup verification and optional CI metadata
+
+- Every new Git bundle is materialized in a disposable bare repository,
+  compared with the recorded refs and HEAD, and checked with full `git fsck`
+  before publication. The explicit `backup-verify` operation runs the same
+  restore proof even for older schema-1 snapshots, not merely BLAKE3/header
+  checks. Verification uses extra temporary disk space in the private store.
+- The unchanged-state fast path performs only hash and ref-header checks and
+  reports this explicitly. It is not a fresh restore proof.
+- Backup CLI receipts list included/excluded categories without claiming a
+  complete GitHub backup. A uniquely detached commit is covered, even when no
+  branch contains that commit. Working changes, external LFS, submodule
+  databases, reflog-only objects and remote identity remain excluded.
+- Opt in to read-only Actions metadata for the explicitly chosen GitHub repo:
+
+      git-studio github-archive OWNER/REPO PRIVATE_STORE --include-ci
+
+  The GitHub archive UI also offers this separately. Requires existing owner
+  authorization with Actions read access. Workflows, workflow runs and job
+  metadata (up to 20 listed runs) are captured; logs, artifact binaries,
+  secrets and execution are excluded. Existing request/page/size caps apply.
+  Missing/truncated coverage is marked partial; a changing total or failed
+  endpoint aborts the capture. Default archive does not contact Actions APIs.
+  No Actions data beyond the receipt enters the Android portable projection.
+
+Seven Rust tests include a negative control: corrupt the actual bundle pack
+and recompute BLAKE3. The former header/prerequisite check still succeeds,
+but the full verification and restore both reject it. Synthetic CI fixtures
+verify opt-in, endpoint coverage and partial totals. No real private account
+or repository is needed for tests.
+
+Official endpoint contracts: [workflows](https://docs.github.com/en/rest/actions/workflows),
+[workflow runs](https://docs.github.com/en/rest/actions/workflow-runs),
+[workflow jobs](https://docs.github.com/en/rest/actions/workflow-jobs).
+
+
+Desktop callback smoke (private local Broadway backend, no user session
+windows; run after building the Fedora package): start `gtk4-broadwayd`
+on a free localhost port/display and set `GDK_BACKEND=broadway`,
+`BROADWAY_DISPLAY` to that display. With the archive unpacked, run
+`python3 studio/tests/gtk_smoke.py /path/to/git-studio-gtk /path/to/git-studio`.
+The synthetic test covers backup listing, actual verify button's CLI
+restore/fsck, and dispatch of the opt-in CI button without networking.

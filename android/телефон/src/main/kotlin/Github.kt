@@ -8,6 +8,11 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.json.JSONTokener
 import java.io.File
+import java.net.ConnectException
+import java.net.NoRouteToHostException
+import java.net.SocketTimeoutException
+import java.net.SocketException
+import java.net.UnknownHostException
 import java.net.URI
 import java.net.URLEncoder
 import java.security.KeyStore
@@ -21,7 +26,7 @@ import kotlinx.coroutines.*
 internal const val DEVICE_URI = "https://github.com/login/device"
 internal const val REVOKE_URI = "https://github.com/settings/apps/authorizations"
 internal class GithubFailure(val kind:String):Exception(kind)
-internal class HttpFailure(val status:Int):Exception("HTTP")
+internal class HttpFailure(val status:Int,val retryAfterSeconds:Long?=null):Exception("HTTP")
 internal interface GithubTransport {
     fun post(path:String, fields:Map<String,String>):JSONObject
     fun get(path:String,token:String?):Any
@@ -48,7 +53,13 @@ internal class OfficialTransport:GithubTransport {
                 try{c.setFixedLengthStreamingMode(encoded.size);c.outputStream.use{it.write(encoded)}}finally{encoded.fill(0)}
             }
             val status=c.responseCode
-            if(status !in 200..299)throw HttpFailure(status)
+            if(status !in 200..299){
+                val header=c.getHeaderField("Retry-After")
+                val retry=header?.toLongOrNull()?.coerceAtLeast(0L) ?: header?.let{
+                    runCatching{java.time.ZonedDateTime.parse(it,java.time.format.DateTimeFormatter.RFC_1123_DATE_TIME).toEpochSecond()-System.currentTimeMillis()/1000}.getOrNull()?.coerceAtLeast(0L)
+                }
+                throw HttpFailure(status,retry)
+            }
             val raw=c.inputStream.use{SnapshotCodec.read(it)}
             return try{JSONTokener(raw.toString(Charsets.UTF_8)).nextValue()}finally{raw.fill(0)}
         }finally{c.disconnect()}
@@ -63,11 +74,22 @@ internal class OfficialTransport:GithubTransport {
     }
 }
 // Secrets deliberately not data classes: no generated toString exposing tokens.
-internal class DeviceCode(val device:String,val user:String,val expiresAt:Long,var interval:Long)
+internal class DeviceCode(val device:String,val user:String,val expiresAt:Long,var interval:Long){
+    var retryInterval=0L
+        private set
+    fun nextDelay()=maxOf(interval,retryInterval)
+    fun clearRetry(){retryInterval=0L}
+    fun retry(serverDelay:Long?=null):PollResult.Retry{
+        val backoff=(maxOf(interval,retryInterval).coerceAtMost(3600)*2).coerceAtMost(120)
+        retryInterval=maxOf(interval,backoff,serverDelay?:0L)
+        return PollResult.Retry(retryInterval)
+    }
+}
 internal class GithubTokens(val access:String,val refresh:String,val expiresAt:Long,val refreshExpiresAt:Long)
 internal sealed interface PollResult{
     data object Pending:PollResult
     data class Slower(val interval:Long):PollResult
+    data class Retry(val interval:Long):PollResult
     class Granted(val tokens:GithubTokens):PollResult
 }
 internal class GithubApi(private val clientId:String,private val transport:GithubTransport=OfficialTransport(),
@@ -98,7 +120,17 @@ internal class GithubApi(private val clientId:String,private val transport:Githu
     }
     fun poll(code:DeviceCode):PollResult{
         if(clock()>=code.expiresAt)throw GithubFailure("expired_token")
-        val o=transport.post("/login/oauth/access_token",mapOf("client_id" to clientId,"device_code" to code.device,"grant_type" to "urn:ietf:params:oauth:grant-type:device_code"))
+        // Do not discard an in-progress code after temporary transport failure.
+        // Only a transient network error or 5xx response is retryable. Terminal
+        // OAuth denial/expiry and TLS identity errors retain fail-closed behavior.
+        val o=try{transport.post("/login/oauth/access_token",mapOf("client_id" to clientId,"device_code" to code.device,"grant_type" to "urn:ietf:params:oauth:grant-type:device_code"))}
+        catch(e:HttpFailure){if(e.status in 500..599)return code.retry(e.retryAfterSeconds);throw e}
+        catch(e:SocketTimeoutException){return code.retry()}
+        catch(e:UnknownHostException){return code.retry()}
+        catch(e:NoRouteToHostException){return code.retry()}
+        catch(e:ConnectException){return code.retry()}
+        catch(e:SocketException){return code.retry()}
+        code.clearRetry()
         return when(val e=error(o)){
             "authorization_pending"->PollResult.Pending
             "slow_down"->PollResult.Slower(maxOf(code.interval+5,o.optLong("interval",0)).coerceAtMost(3600))

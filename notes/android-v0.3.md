@@ -1,0 +1,3 @@
+- Keep the same device authorization code during temporary network and server failures, respecting retry timing and expiration.
+- Copy one-time device code with one tap; login still uses official GitHub browser and the existing encrypted device-local cache.
+- Preview: compiled production JVM recovery tests pass; debug instrumentation compilation and lint checked. Real login and physical-device QA remain outstanding.

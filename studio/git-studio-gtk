@@ -137,6 +137,7 @@ class Window(Gtk.ApplicationWindow):
             fresh=Gtk.Button(label="Обновить релизы");fresh.connect("clicked",lambda *_:self.releases(r,True));rowbox.append(fresh);self.detail.append(rowbox)
             if not r.get("private"):
                 archive=Gtk.Button(label="Архивировать состояние GitHub…");archive.connect("clicked",lambda *_:self.create_github_archive(r));self.detail.append(archive)
+                ci=Gtk.Button(label="Архив GitHub + метаданные CI…");ci.connect("clicked",lambda *_:self.create_github_archive(r,include_ci=True));self.detail.append(ci)
                 linked=Gtk.Button(label="Архив GitHub + выбранный локальный bundle…");linked.connect("clicked",lambda *_:self.choose_folder("Выберите папку локального снимка с таким же именем репозитория (связь не проверяется удалённо)",lambda p:self.create_github_archive(r,p)));self.detail.append(linked)
                 self.detail.append(label("Метаданные репозитория, issues/PR/comments/reviews, releases и assets metadata. Не скачивает бинарные assets и не выполняет удалённых изменений.","dim-label"))
             else:self.detail.append(label("Приватный архив только с явным --allow-private в CLI.","dim-label"))
@@ -176,13 +177,13 @@ class Window(Gtk.ApplicationWindow):
         self.detail.append(label(f"Рабочая папка при сохранении: {dirty.get('status','unknown')} · изменено {dirty.get('tracked_changed','—')} · неотслеживаемых групп {dirty.get('untracked_groups','—')}","dim-label"))
         metadata=r.get("offline_metadata")
         if metadata:self.detail.append(label("Связанные офлайн-метаданные: "+str(metadata.get("cache_document_digest",""))[:12],"dim-label"))
-        self.detail.append(label("Копия зафиксированной истории Git. Не рабочая папка, не удалённый GitHub, не LFS-объекты.","dim-label"))
+        self.detail.append(label("История Git, refs и HEAD. Без незакоммиченных/неотслеживаемых файлов, LFS, submodules, конфигурации и GitHub-метаданных.","dim-label"))
         verify=Gtk.Button(label="Проверить целостность");verify.connect("clicked",lambda *_:self.verify_backup(r));self.detail.append(verify)
         restore=Gtk.Button(label="Восстановить в новую bare-папку…");restore.connect("clicked",lambda *_:self.restore_backup(r));self.detail.append(restore)
     def verify_backup(self,r):
         if self.busy:return
-        self.status.set_text("Проверка локального bundle…")
-        self.async_call(("backup-verify",r["snapshot"]),lambda d:self.status.set_text(f"Проверено: {d['refs_count']} refs и хеш содержимого"))
+        self.status.set_text("Пробное восстановление во временную папку и fsck…")
+        self.async_call(("backup-verify",r["snapshot"]),lambda d:self.status.set_text(f"Проверено: {d['refs_count']} refs · BLAKE3, пробное восстановление и fsck"))
     def restore_backup(self,r):
         if self.busy:return
         def chosen(parent):
@@ -196,12 +197,13 @@ class Window(Gtk.ApplicationWindow):
                 self.async_call(("backup-restore",r["snapshot"],dest),lambda d:self.status.set_text(f"Восстановлено: {d['refs_count']} refs · без перезаписи"))
             dlg.connect("response",result);dlg.present()
         self.choose_folder("Выберите родительскую папку (будет создана новая bare-папка)",chosen)
-    def create_github_archive(self,r,bundle=None):
+    def create_github_archive(self,r,bundle=None,include_ci=False):
         if self.busy:return
         def chosen(parent):
             store=str(pathlib.Path(parent)/"Git Studio GitHub Archives")
             args=["github-archive",r["locator"],store]
             if bundle:args.extend(["--bundle",bundle])
+            if include_ci:args.append("--include-ci")
             self.status.set_text("Чтение GitHub через API… Только выбранный репозиторий")
             def done(d):
                 self.github_archive_store=store

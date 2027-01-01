@@ -7,6 +7,7 @@ use crate::backup::{private_dir,new_private,resolve_new,Staging,publish,ensure_e
 const PAGE_ITEMS:usize=100;
 const PAGE_MAX:usize=5;
 const PR_MAX:usize=20;
+const CI_RUN_MAX:usize=20;
 const REQUEST_MAX:usize=120;
 const RESPONSE_MAX:usize=8*1024*1024;
 const ARCHIVE_MAX:usize=64*1024*1024;
@@ -72,16 +73,31 @@ impl Capture{
   Ok(r.body)
  }
  fn pages(&mut self,src:&mut impl Source,key:&str,path:&str)->Result<Vec<Value>>{
-  let mut out=vec![];let mut etags=vec![];let mut complete=false;
+  self.pages_wrapped(src,key,path,None)
+ }
+ // GitHub Actions list APIs wrap records with total_count. This is metadata
+ // only: no logs, artifact downloads, or workflow execution endpoints.
+ fn pages_wrapped(&mut self,src:&mut impl Source,key:&str,path:&str,array_key:Option<&str>)->Result<Vec<Value>>{
+  let mut out=vec![];let mut etags=vec![];let mut complete=false;let mut expected=None;
   for page in 1..=PAGE_MAX{
    if self.requests>=REQUEST_MAX{break}
    let sep=if path.contains('?'){'&'}else{'?'};
    let endpoint=format!("{path}{sep}per_page={PAGE_ITEMS}&page={page}");
    let r=self.get(src,&endpoint)?;
-   let a=r.body.as_array().context("expected GitHub page array")?;
+   let a=if let Some(k)=array_key{
+    let total=r.body["total_count"].as_u64().context("missing Actions total_count")?;
+    if expected.is_some_and(|e|e!=total){bail!("Actions total_count changed during capture")}
+    expected=Some(total);
+    r.body[k].as_array().context("expected Actions page records")?
+   }else{r.body.as_array().context("expected GitHub page array")?};
    if a.len()>PAGE_ITEMS{bail!("unexpected GitHub page size")}
+   if array_key.is_some()&&a.iter().any(|v|v["id"].as_u64().is_none_or(|n|n==0)){bail!("invalid Actions record ID")}
    out.extend(a.iter().cloned());etags.push(r.etag);
    if !r.next{complete=true;break}
+  }
+  if let Some(total)=expected{
+   if out.len() as u64>total{bail!("Actions capture has more records than total_count")}
+   if out.len() as u64!=total{complete=false}
   }
   // Canonical sorting means changed pagination order doesn't duplicate states.
   normalized_array(&mut out);
@@ -91,7 +107,7 @@ impl Capture{
  }
 }
 fn slug_valid(s:&str)->bool{super::slug(s)}
-fn acquire(src:&mut impl Source,slug:&str,allow_private:bool)->Result<Capture>{
+fn acquire(src:&mut impl Source,slug:&str,allow_private:bool,include_ci:bool)->Result<Capture>{
  if !slug_valid(slug){bail!("invalid owner/repository slug")}
  let mut c=Capture::new();
  let actor=c.get(src,"user")?;let login=actor.body["login"].as_str().context("authenticated login unavailable")?;
@@ -106,6 +122,15 @@ fn acquire(src:&mut impl Source,slug:&str,allow_private:bool)->Result<Capture>{
  c.pages(src,"pull_review_comments",&format!("{prefix}/pulls/comments?sort=created&direction=asc"))?;
  let releases=c.pages(src,"releases",&format!("{prefix}/releases"))?;
  c.pages(src,"tags",&format!("{prefix}/tags"))?;
+ if include_ci{
+  c.pages_wrapped(src,"actions/workflows",&format!("{prefix}/actions/workflows"),Some("workflows"))?;
+  let runs=c.pages_wrapped(src,"actions/runs",&format!("{prefix}/actions/runs"),Some("workflow_runs"))?;
+  if runs.len()>CI_RUN_MAX{c.limitations.push(format!("Actions job detail capped at {CI_RUN_MAX} of {} listed runs",runs.len()));}
+  for run in runs.iter().take(CI_RUN_MAX){
+   let n=run["id"].as_u64().filter(|n|*n>0).context("invalid Actions run ID")?;
+   c.pages_wrapped(src,&format!("actions/run/{n}/jobs"),&format!("{prefix}/actions/runs/{n}/jobs?filter=all"),Some("jobs"))?;
+  }
+ }
  if pulls.len()>PR_MAX{c.limitations.push(format!("PR detail/reviews capped at {PR_MAX} of {} listed PRs",pulls.len()));}
  for pr in pulls.iter().take(PR_MAX){
   let n=pr["number"].as_u64().filter(|n|*n>0).context("invalid PR number")?;
@@ -142,15 +167,16 @@ fn validate(dir:&Path,m:&ArchiveManifest)->Result<()>{
  if b.len() as u64!=m.metadata_bytes||digest_bytes(&b)!=m.metadata_hash{bail!("archive metadata integrity mismatch")}
  let data:BTreeMap<String,Value>=serde_json::from_slice(&b)?;
  if state_digest(&data,&m.coverage,&m.limitations,&m.local_bundle)?!=m.state_digest{bail!("archive state digest mismatch")}
+ if m.complete!=m.limitations.is_empty()||m.complete&&m.coverage.iter().any(|c|!c.complete){bail!("archive coverage summary inconsistent")}
  Ok(())
 }
 fn write_file(p:&Path,b:&[u8])->Result<()>{
  let mut f=fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(p)?;f.write_all(b)?;f.sync_all()?;Ok(())
 }
-fn create_with(src:&mut impl Source,slug:&str,store:&Path,allow_private:bool,bundle:Option<Value>)->Result<Value>{
+fn create_with(src:&mut impl Source,slug:&str,store:&Path,allow_private:bool,bundle:Option<Value>,include_ci:bool)->Result<Value>{
  // Validate destination policy before requests, without creating any store.
  if fs::symlink_metadata(store).is_ok(){let d=private_dir(store)?;ensure_external_destination(&d)?;}else{let d=resolve_new(store)?;ensure_external_destination(d.parent().context("missing parent")?)?;}
- let started=super::now();let c=acquire(src,slug,allow_private)?;
+ let started=super::now();let c=acquire(src,slug,allow_private,include_ci)?;
  let finished=super::now();let state_digest=state_digest(&c.metadata,&c.coverage,&c.limitations,&bundle)?;
  let data=serde_json::to_vec(&c.metadata)?;if data.len()>ARCHIVE_MAX{bail!("metadata archive exceeds 64 MiB")}
  let hash=digest_bytes(&data);
@@ -167,9 +193,9 @@ fn create_with(src:&mut impl Source,slug:&str,store:&Path,allow_private:bool,bun
  validate(&snap,&m)?;File::open(&snap)?.sync_all()?;publish(&snap,&dest)?;
  Ok(json!({"status":"created","snapshot":dest,"state_digest":state_digest,"metadata_hash":hash,"metadata_bytes":m.metadata_bytes,"capture_finished_at":finished,"complete":m.complete,"request_count":m.request_count,"limitations":m.limitations,"local_bundle":m.local_bundle}))
 }
-pub fn create(slug:&str,store:&Path,allow_private:bool,bundle:Option<&Path>)->Result<Value>{
+pub fn create(slug:&str,store:&Path,allow_private:bool,bundle:Option<&Path>,include_ci:bool)->Result<Value>{
  let bundle=bundle.map(|p|linked_receipt(p,slug)).transpose()?;
- create_with(&mut Gh,slug,store,allow_private,bundle)
+ create_with(&mut Gh,slug,store,allow_private,bundle,include_ci)
 }
 pub fn list(store:&Path)->Result<Value>{
  let store=private_dir(store)?;let mut out=vec![];
@@ -187,13 +213,16 @@ pub(crate) fn portable_receipt(dir:&Path,slug:&str)->Result<Value>{
 }
 #[cfg(test)]mod tests{
  use super::*;
- struct Fake{calls:usize,revision:u64,fail_at:Option<usize>,many_pages:bool,private:bool,flip_order:bool}
+ struct Fake{calls:usize,revision:u64,fail_at:Option<usize>,many_pages:bool,private:bool,flip_order:bool,ci_total:u64,paths:Vec<String>}
  impl Source for Fake{
   fn get(&mut self,path:&str)->Result<Reply>{
-   self.calls+=1;if self.fail_at==Some(self.calls){bail!("rate limited or interrupted")}
+   self.paths.push(path.to_owned());self.calls+=1;if self.fail_at==Some(self.calls){bail!("rate limited or interrupted")}
    let mut next=false;
    let body=if path=="user"{json!({"login":"fixture"})}
    else if path=="repos/fixture/sample"{json!({"full_name":"fixture/sample","private":self.private,"updated":self.revision})}
+   else if path.contains("/actions/workflows?"){json!({"total_count":1,"workflows":[{"id":81,"name":"Fixture CI"}]})}
+   else if path.contains("/actions/runs?"){json!({"total_count":self.ci_total,"workflow_runs":[{"id":82,"status":"completed","conclusion":"success"}]})}
+   else if path.contains("/actions/runs/82/jobs?"){json!({"total_count":1,"jobs":[{"id":83,"name":"test","conclusion":"success"}]})}
    else if path.contains("/issues?"){
     let page=path.rsplit("page=").next().unwrap().parse::<u64>()?;
     next=self.many_pages||page==1;
@@ -209,26 +238,44 @@ pub(crate) fn portable_receipt(dir:&Path,slug:&str)->Result<Value>{
   }
  }
  struct Tmp(std::path::PathBuf);impl Tmp{fn new()->Self{let p=std::env::temp_dir().join(format!("github-archive-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));fs::create_dir(&p).unwrap();Self(p)}}impl Drop for Tmp{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
- fn fake()->Fake{Fake{calls:0,revision:1,fail_at:None,many_pages:false,private:false,flip_order:false}}
+ fn fake()->Fake{Fake{calls:0,revision:1,fail_at:None,many_pages:false,private:false,flip_order:false,ci_total:1,paths:vec![]}}
  #[test]fn pages_and_dedup(){
-  let t=Tmp::new();let store=t.0.join("store");let mut f=fake();let a=create_with(&mut f,"fixture/sample",&store,false,None).unwrap();
+  let t=Tmp::new();let store=t.0.join("store");let mut f=fake();let a=create_with(&mut f,"fixture/sample",&store,false,None,false).unwrap();
   assert_eq!(a["status"],"created");assert_eq!(a["complete"],true);
   let p=Path::new(a["snapshot"].as_str().unwrap());let m=manifest(p).unwrap();assert!(m.coverage.iter().any(|c|c.endpoint.contains("/issues?")&&c.pages==2&&c.items==4));
   assert!(m.coverage.iter().any(|c|c.endpoint.contains("/pulls/7/reviews")&&c.complete));
   assert!(m.coverage.iter().any(|c|c.endpoint.contains("/releases/99/assets")&&c.complete));
-  let mut f=fake();f.flip_order=true;let b=create_with(&mut f,"fixture/sample",&store,false,None).unwrap();assert_eq!(b["status"],"unchanged");
+  let mut f=fake();f.flip_order=true;let b=create_with(&mut f,"fixture/sample",&store,false,None,false).unwrap();assert_eq!(b["status"],"unchanged");
   assert_eq!(list(&store).unwrap().as_array().unwrap().len(),1);
-  let mut f=fake();f.revision=2;let b=create_with(&mut f,"fixture/sample",&store,false,None).unwrap();assert_ne!(a["state_digest"],b["state_digest"]);assert_eq!(list(&store).unwrap().as_array().unwrap().len(),2);
-  fs::write(p.join("github-metadata.json"),"{}").unwrap();assert!(verify(p).is_err());let mut f=fake();assert!(create_with(&mut f,"fixture/sample",&store,false,None).is_err());assert_eq!(fs::read_to_string(p.join("github-metadata.json")).unwrap(),"{}");
+  let mut f=fake();f.revision=2;let b=create_with(&mut f,"fixture/sample",&store,false,None,false).unwrap();assert_ne!(a["state_digest"],b["state_digest"]);assert_eq!(list(&store).unwrap().as_array().unwrap().len(),2);
+  fs::write(p.join("github-metadata.json"),"{}").unwrap();assert!(verify(p).is_err());let mut f=fake();assert!(create_with(&mut f,"fixture/sample",&store,false,None,false).is_err());assert_eq!(fs::read_to_string(p.join("github-metadata.json")).unwrap(),"{}");
  }
  #[test]fn bounded_fail_closed(){
   let t=Tmp::new();let store=t.0.join("store");
-  let mut f=fake();f.fail_at=Some(5);assert!(create_with(&mut f,"fixture/sample",&store,false,None).is_err());assert!(!store.exists());
-  let mut f=fake();f.private=true;assert!(create_with(&mut f,"fixture/sample",&store,false,None).is_err());assert!(!store.exists());
-  let mut f=fake();f.many_pages=true;let a=create_with(&mut f,"fixture/sample",&store,false,None).unwrap();assert_eq!(a["complete"],false);
+  let mut f=fake();f.fail_at=Some(5);assert!(create_with(&mut f,"fixture/sample",&store,false,None,false).is_err());assert!(!store.exists());
+  let mut f=fake();f.private=true;assert!(create_with(&mut f,"fixture/sample",&store,false,None,false).is_err());assert!(!store.exists());
+  let mut f=fake();f.many_pages=true;let a=create_with(&mut f,"fixture/sample",&store,false,None,false).unwrap();assert_eq!(a["complete"],false);
   let p=Path::new(a["snapshot"].as_str().unwrap());let m=manifest(p).unwrap();assert!(m.coverage.iter().any(|c|c.pages==PAGE_MAX&&!c.complete));
-  let old=fs::read(p.join("github-metadata.json")).unwrap();let mut f=fake();f.fail_at=Some(6);assert!(create_with(&mut f,"fixture/sample",&store,false,None).is_err());assert_eq!(old,fs::read(p.join("github-metadata.json")).unwrap());
+  let old=fs::read(p.join("github-metadata.json")).unwrap();let mut f=fake();f.fail_at=Some(6);assert!(create_with(&mut f,"fixture/sample",&store,false,None,false).is_err());assert_eq!(old,fs::read(p.join("github-metadata.json")).unwrap());
   assert_eq!(list(&store).unwrap().as_array().unwrap().len(),1);
+ }
+ #[test]fn actions_metadata_opt_in_and_partial(){
+  let t=Tmp::new();let store=t.0.join("store");
+  let mut f=fake();let old=create_with(&mut f,"fixture/sample",&store,false,None,false).unwrap();
+  assert!(f.paths.iter().all(|p|!p.contains("/actions/")));
+  let mut f=fake();let fresh=create_with(&mut f,"fixture/sample",&store,false,None,true).unwrap();
+  assert_ne!(old["state_digest"],fresh["state_digest"]);assert_eq!(fresh["complete"],true);
+  let p=Path::new(fresh["snapshot"].as_str().unwrap());
+  let m=manifest(p).unwrap();
+  assert!(m.coverage.iter().any(|c|c.endpoint.contains("/actions/workflows")&&c.items==1&&c.complete));
+  assert!(m.coverage.iter().any(|c|c.endpoint.contains("/actions/runs/82/jobs")&&c.items==1&&c.complete));
+  assert_eq!(inspect(p,"actions/run/82/jobs").unwrap()[0]["conclusion"],"success");
+  assert!(f.paths.iter().all(|p|!p.contains("/logs")&&!p.contains("/artifacts")&&!p.contains("/secrets")));
+  let mut f=fake();f.ci_total=2;let part=create_with(&mut f,"fixture/sample",&store,false,None,true).unwrap();
+  assert_eq!(part["complete"],false);
+  let p=Path::new(part["snapshot"].as_str().unwrap());
+  let m=manifest(p).unwrap();assert!(m.coverage.iter().any(|c|c.endpoint.ends_with("/actions/runs")&&!c.complete));
+  assert!(verify(p).is_ok());
  }
  #[test]fn parse_http(){
   let r=parse_reply(b"HTTP/2 200 OK\r\nETag: abc\r\nLink: <x>; rel=\"next\"\r\n\r\n[]").unwrap();assert_eq!(r.etag.as_deref(),Some("abc"));assert!(r.next);

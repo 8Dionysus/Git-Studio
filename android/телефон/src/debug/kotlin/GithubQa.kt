@@ -23,7 +23,7 @@ class GithubQaInstrumentation:Instrumentation(){
             val nextRefresh="ghr_"+"ROTATED".repeat(6)
             fun token(a:String,r:String)=JSONObject().put("access_token",a).put("refresh_token",r)
                 .put("expires_in",28800).put("refresh_token_expires_in",15897600).put("token_type","bearer")
-            var polls=0;var writePermission=false;var failPage=false
+            var polls=0;var writePermission=false;var failPage=false;var deny=false
             val calls=mutableListOf<String>()
             fun repo(n:Int,private:Boolean)=JSONObject().put("full_name","fixture/repo-$n").put("name","repo-$n")
                 .put("private",private).put("stargazers_count",n).put("archived",false)
@@ -41,9 +41,11 @@ class GithubQaInstrumentation:Instrumentation(){
                         else->if(fields["grant_type"]=="refresh_token"){
                             check(fields["refresh_token"]==refresh)
                             token(nextAccess,nextRefresh)
-                        }else when(++polls){
-                            1->JSONObject().put("error","authorization_pending")
-                            2->JSONObject().put("error","slow_down").put("interval",10)
+                        }else if(deny)JSONObject().put("error","access_denied") else when(++polls){
+                            1->throw java.net.SocketTimeoutException()
+                            2->throw HttpFailure(503,35)
+                            3->JSONObject().put("error","authorization_pending")
+                            4->JSONObject().put("error","slow_down").put("interval",10)
                             else->token(access,refresh)
                         }
                     }
@@ -64,7 +66,12 @@ class GithubQaInstrumentation:Instrumentation(){
             }
             val api=GithubApi("Iv1.syntheticfixture",tr){now}
             val d=api.begin();check(d.user=="ABCD-EFGH"&&d.interval==5L)
-            check(api.poll(d)==PollResult.Pending)
+            check((api.poll(d) as PollResult.Retry).interval==10L&&d.nextDelay()==10L)
+            check((api.poll(d) as PollResult.Retry).interval==35L&&d.nextDelay()==35L)
+            check(api.poll(d)==PollResult.Pending&&d.nextDelay()==5L)
+            // Same device code survives temporary failures. API-level denial
+            // remains terminal and is tested separately below.
+
             val slower=api.poll(d) as PollResult.Slower;check(slower.interval==10L);d.interval=slower.interval
             val t=(api.poll(d) as PollResult.Granted).tokens
             check(t.access==access&&t.refresh==refresh)
@@ -82,10 +89,13 @@ class GithubQaInstrumentation:Instrumentation(){
             check(vault.loadCapture()!!.snapshot.repositories.size==102)
             val sealed=File(dir,"capture.sealed");val bytes=sealed.readBytes();bytes[bytes.lastIndex]=(bytes.last().toInt() xor 1).toByte();sealed.writeBytes(bytes)
             val tampered=runCatching{vault.loadCapture()};check(tampered.isFailure)
+            deny=true
+            try{api.poll(d);error("Retried terminal denial")}catch(e:GithubFailure){check(e.kind=="access_denied")}
+            deny=false
             now=d.expiresAt+1
             try{api.poll(d);error("Accepted expired code")}catch(e:GithubFailure){check(e.kind=="expired_token")}
             vault.clear();check(vault.loadTokens()==null&&vault.loadCapture()==null)
-            out.putString("stream","PASS GitHub device flow mock pending/slow-down/expiry, expiring token rotation, pagination/public and selected private merge, unsafe write rejection, failed-page cache preservation, encrypted Android Keystore storage, corruption detection and logout\n")
+            out.putString("stream","PASS GitHub device flow mock transient timeout/503 Retry-After, pending/slow-down/expiry, expiring token rotation, pagination/public and selected private merge, unsafe write rejection, failed-page cache preservation, encrypted Android Keystore storage, corruption detection and logout\n")
             finish(Activity.RESULT_OK,out)
         }catch(e:Throwable){
             // Test type only; do not print response or credential content.

@@ -13,6 +13,7 @@ version="$(sed -n 's/.*versionName = "\([0-9.]*\)".*/\1/p' build.gradle.kts)"
 [[ "$version" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]
 flags=(--console=plain --max-workers=2); [[ "${GRADLE_OFFLINE:-0}" != 1 ]] || flags+=(--offline)
 "${GRADLE_BIN:-gradle}" "${flags[@]}" -Pabi=arm64-v8a assembleRelease
+"$root/scripts/verify-android-source.sh"
 mapfile -t apks < <(find build/outputs/apk/release -maxdepth 1 -name '*.apk' -type f)
 [[ "${#apks[@]}" == 1 ]]
 mkdir -p "$root/release-assets"
