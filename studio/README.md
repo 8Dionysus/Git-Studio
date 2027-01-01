@@ -287,3 +287,36 @@ on a free localhost port/display and set `GDK_BACKEND=broadway`,
 `python3 studio/tests/gtk_smoke.py /path/to/git-studio-gtk /path/to/git-studio`.
 The synthetic test covers backup listing, actual verify button's CLI
 restore/fsck, and dispatch of the opt-in CI button without networking.
+
+## 0.3.3 — Explicit GitHub mirror + metadata backup
+
+    git-studio github-backup OWNER/REPO PRIVATE_BUNDLE_STORE PRIVATE_METADATA_STORE [--allow-private] [--include-ci]
+
+Select a repository owned by the current `gh` identity. The API must confirm
+its exact slug, numeric ID, visibility, canonical HTTPS URL and reported size
+(no more than 1 GiB). Private captures require explicit opt-in; the existing
+gh credential helper is used only for private HTTPS Git, without modifying
+global configuration. Public clones need no helper. Only canonical github.com
+HTTPS, redirects disabled; no checkout, local/SSH transport, prompts, credential
+URL or remote writes.
+
+The private temporary bare mirror is bounded by 120 seconds and per-file
+1 GiB RLIMIT, with an aggregate mirror size check during transfer and on
+completion (not a filesystem quota). The two heads/tags advertisements have
+30-second / 4 MiB limits. Both exact ref maps must agree with the mirror:
+name and target ID, annotated tags included. Changed/missing refs refuse
+publication. Existing Git bundle limits and isolated restore/fsck still apply.
+Stable remote ID+slug and state identify repeated backups; existing snapshots
+are not overwritten. Private stores must be separate sibling or unrelated
+directories. Metadata is captured through the bounded provider after bundle
+verification; if metadata fails, the already verified Git bundle is kept and
+its location reported. Earlier local checkout backups remain untouched.
+
+Use the new GitHub GUI button to choose both stores under a parent directory,
+with an optional CI/private confirmation. This is not an atomic GitHub server
+snapshot or a full server restore. Only advertised accessible committed Git
+objects are captured; external Git LFS bodies, working tree/untracked files,
+submodule object stores, binary release assets and unsupported metadata remain
+excluded. Metadata is a separate bounded observation; incomplete coverage is
+reported explicitly. Real selected-repository QA is separate from synthetic
+verification.

@@ -6,7 +6,7 @@ from gi.repository import Gtk, GLib, Gio
 BASE=pathlib.Path(__file__).resolve().parent
 CORE=pathlib.Path(os.environ.get("GIT_STUDIO_CORE",BASE/"target/release/git-studio"))
 def call(*args):
-    p=subprocess.run([str(CORE),*args],capture_output=True,text=True,timeout=600 if args and str(args[0]).startswith(("backup-","github-archive")) else 120)
+    p=subprocess.run([str(CORE),*args],capture_output=True,text=True,timeout=1800 if args and args[0]=="github-backup" else 600 if args and str(args[0]).startswith(("backup-","github-archive")) else 120)
     if p.returncode: raise RuntimeError(p.stderr.strip() or "Ошибка источника")
     return json.loads(p.stdout)
 def label(text,css=None):
@@ -135,6 +135,8 @@ class Window(Gtk.ApplicationWindow):
             rowbox=Gtk.Box(spacing=6)
             cached=Gtk.Button(label="Релизы · офлайн");cached.connect("clicked",lambda *_:self.releases(r,False));rowbox.append(cached)
             fresh=Gtk.Button(label="Обновить релизы");fresh.connect("clicked",lambda *_:self.releases(r,True));rowbox.append(fresh);self.detail.append(rowbox)
+            if r.get("private") is not None:
+                remote=Gtk.Button(label="Резервная копия GitHub (Git + метаданные)…");remote.connect("clicked",lambda *_:self.create_remote_backup(r));self.detail.append(remote)
             if not r.get("private"):
                 archive=Gtk.Button(label="Архивировать состояние GitHub…");archive.connect("clicked",lambda *_:self.create_github_archive(r));self.detail.append(archive)
                 ci=Gtk.Button(label="Архив GitHub + метаданные CI…");ci.connect("clicked",lambda *_:self.create_github_archive(r,include_ci=True));self.detail.append(ci)
@@ -198,6 +200,33 @@ class Window(Gtk.ApplicationWindow):
                 self.async_call(("backup-restore",r["snapshot"],dest),lambda d:self.status.set_text(f"Восстановлено: {d['refs_count']} refs · без перезаписи"))
             dlg.connect("response",result);dlg.present()
         self.choose_folder("Выберите родительскую папку (будет создана новая bare-папка)",chosen)
+    def create_remote_backup(self,r):
+        if self.busy:return
+        dlg=Gtk.Dialog(title="Резервная копия GitHub",transient_for=self,modal=True)
+        dlg.add_button("Отмена",Gtk.ResponseType.CANCEL);dlg.add_button("Продолжить",Gtk.ResponseType.OK)
+        body=dlg.get_content_area()
+        body.append(label(r["locator"]+" · зеркало Git и метаданные. До 1 ГиБ, без удалённых изменений."))
+        ci=Gtk.CheckButton(label="Включить метаданные CI (без логов и бинарных файлов)");body.append(ci)
+        private=Gtk.CheckButton(label="Разрешить локальную приватную копию этого репозитория")
+        if r.get("private") is True:body.append(private)
+        def result(_,response):
+            include_ci=ci.get_active();allow_private=private.get_active();dlg.destroy()
+            if response!=Gtk.ResponseType.OK:return
+            if r.get("private") is True and not allow_private:
+                self.status.set_text("Приватная копия не разрешена");return
+            def chosen(parent):
+                bundles=str(pathlib.Path(parent)/"Git Studio Backups");metadata=str(pathlib.Path(parent)/"Git Studio GitHub Archives")
+                args=["github-backup",r["locator"],bundles,metadata]
+                if include_ci:args.append("--include-ci")
+                if allow_private:args.append("--allow-private")
+                self.status.set_text("GitHub · проверка доступа, зеркало Git, refs и метаданные…")
+                def done(d):
+                    self.backup_store=bundles;self.github_archive_store=metadata
+                    proof=d["remote_git"];complete=d["metadata"]["complete"]
+                    self.status.set_text(f"Git: {proof['heads']} веток · {proof['tags']} тегов, восстановление проверено · метаданные: "+("в пределах выбора" if complete else "частичный архив"))
+                self.async_call(tuple(args),done)
+            self.choose_folder("Куда сохранить два приватных каталога резервной копии?",chosen)
+        dlg.connect("response",result);dlg.present()
     def create_github_archive(self,r,bundle=None,include_ci=False):
         if self.busy:return
         def chosen(parent):

@@ -107,7 +107,8 @@ impl Capture{
  }
 }
 fn slug_valid(s:&str)->bool{super::slug(s)}
-fn acquire(src:&mut impl Source,slug:&str,allow_private:bool,include_ci:bool)->Result<Capture>{
+fn acquire(src:&mut impl Source,slug:&str,allow_private:bool,include_ci:bool)->Result<Capture>{acquire_expected(src,slug,allow_private,include_ci,None)}
+fn acquire_expected(src:&mut impl Source,slug:&str,allow_private:bool,include_ci:bool,expected_id:Option<u64>)->Result<Capture>{
  if !slug_valid(slug){bail!("invalid owner/repository slug")}
  let mut c=Capture::new();
  let actor=c.get(src,"user")?;let login=actor.body["login"].as_str().context("authenticated login unavailable")?;
@@ -115,6 +116,7 @@ fn acquire(src:&mut impl Source,slug:&str,allow_private:bool,include_ci:bool)->R
  let prefix=format!("repos/{slug}");
  let info=c.object(src,"repository",&prefix)?;
  if !info["full_name"].as_str().is_some_and(|n|n.eq_ignore_ascii_case(slug)){bail!("repository identity mismatch")}
+ if let Some(id)=expected_id{if info["id"].as_u64()!=Some(id){bail!("GitHub numeric repository identity changed before metadata capture")}}
  if info["private"]!=false&&!allow_private{bail!("private repository requires explicit --allow-private")}
  c.pages(src,"issues",&format!("{prefix}/issues?state=all&sort=created&direction=asc"))?;
  c.pages(src,"issue_comments",&format!("{prefix}/issues/comments?sort=created&direction=asc"))?;
@@ -174,9 +176,12 @@ fn write_file(p:&Path,b:&[u8])->Result<()>{
  let mut f=fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(p)?;f.write_all(b)?;f.sync_all()?;Ok(())
 }
 fn create_with(src:&mut impl Source,slug:&str,store:&Path,allow_private:bool,bundle:Option<Value>,include_ci:bool)->Result<Value>{
+ create_with_expected(src,slug,store,allow_private,bundle,include_ci,None)
+}
+fn create_with_expected(src:&mut impl Source,slug:&str,store:&Path,allow_private:bool,bundle:Option<Value>,include_ci:bool,expected_id:Option<u64>)->Result<Value>{
  // Validate destination policy before requests, without creating any store.
  if fs::symlink_metadata(store).is_ok(){let d=private_dir(store)?;ensure_external_destination(&d)?;}else{let d=resolve_new(store)?;ensure_external_destination(d.parent().context("missing parent")?)?;}
- let started=super::now();let c=acquire(src,slug,allow_private,include_ci)?;
+ let started=super::now();let c=if expected_id.is_some(){acquire_expected(src,slug,allow_private,include_ci,expected_id)?}else{acquire(src,slug,allow_private,include_ci)?};
  let finished=super::now();let state_digest=state_digest(&c.metadata,&c.coverage,&c.limitations,&bundle)?;
  let data=serde_json::to_vec(&c.metadata)?;if data.len()>ARCHIVE_MAX{bail!("metadata archive exceeds 64 MiB")}
  let hash=digest_bytes(&data);
@@ -196,6 +201,28 @@ fn create_with(src:&mut impl Source,slug:&str,store:&Path,allow_private:bool,bun
 pub fn create(slug:&str,store:&Path,allow_private:bool,bundle:Option<&Path>,include_ci:bool)->Result<Value>{
  let bundle=bundle.map(|p|linked_receipt(p,slug)).transpose()?;
  create_with(&mut Gh,slug,store,allow_private,bundle,include_ci)
+}
+// Remote backup reuses the same bounded GET implementation, but also
+// imposes an overall metadata acquisition deadline.
+struct DeadlineSource{until:std::time::Instant}
+impl Source for DeadlineSource{
+ fn get(&mut self,endpoint:&str)->Result<Reply>{
+  if std::time::Instant::now()>=self.until{bail!("GitHub metadata time budget reached")}
+  let result=Gh.get(endpoint)?;
+  if std::time::Instant::now()>=self.until{bail!("GitHub metadata time budget reached")}
+  Ok(result)
+ }
+}
+pub(crate) fn remote_plan(slug:&str,allow_private:bool)->Result<super::remote_backup::Plan>{
+ let mut gh=Gh;
+ let actor=gh.get("user")?.body;
+ if !actor["login"].as_str().is_some_and(|login|slug.split('/').next().is_some_and(|owner|owner.eq_ignore_ascii_case(login))){bail!("only currently authenticated user repositories may be backed up")}
+ let info=gh.get(&format!("repos/{slug}"))?.body;
+ super::remote_backup::plan(slug,&actor,&info,allow_private)
+}
+pub(crate) fn capture_remote_metadata(slug:&str,store:&Path,allow_private:bool,bundle:&Path,include_ci:bool,github_id:u64)->Result<Value>{
+ let receipt=linked_receipt(bundle,slug)?;
+ create_with_expected(&mut DeadlineSource{until:std::time::Instant::now()+std::time::Duration::from_secs(300)},slug,store,allow_private,Some(receipt),include_ci,Some(github_id))
 }
 pub fn list(store:&Path)->Result<Value>{
  let store=private_dir(store)?;let mut out=vec![];

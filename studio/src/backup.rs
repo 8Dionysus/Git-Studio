@@ -3,8 +3,8 @@ use anyhow::{Result,bail,Context};
 use serde::{Serialize,Deserialize};
 use serde_json::{json,Value};
 use std::{path::{Path,PathBuf},fs::{self,File},io::{Read,Write},process::{Command,Output},os::unix::{fs::{DirBuilderExt,OpenOptionsExt,PermissionsExt},process::CommandExt},collections::BTreeMap};
-const MAX_BUNDLE:u64=1024*1024*1024;
-const MAX_REFS:usize=10_000;
+pub(crate) const MAX_BUNDLE:u64=1024*1024*1024;
+pub(crate) const MAX_REFS:usize=10_000;
 const MANIFEST_LIMIT:u64=4*1024*1024;
 
 #[derive(Debug,Clone,Serialize,Deserialize,PartialEq,Eq)]
@@ -32,7 +32,7 @@ fn git(repo:Option<&Path>,args:&[&str],cap:bool)->Result<String>{
 // Only canonical github.com origin forms. No URL rewriting, includes,
 /// alternate hosts, ports, HTTPS userinfo, query, fragments or arbitrary SSH
 /// users. Git's fixed SSH user "git" is a transport literal, not a credential.
-fn normalize_repo_slug(s:&str)->Option<String>{
+pub(crate) fn normalize_repo_slug(s:&str)->Option<String>{
  if !super::slug(s){return None}
  let (owner,repo)=s.split_once('/')?;
  if owner.len()>39||!owner.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-')||
@@ -75,6 +75,10 @@ fn read_state(repo:&Path)->Result<State>{
  if refs.is_empty(){bail!("repository has no named refs")}
  if let Some(h)=&symbolic_head{if refs.get(h)!=Some(&head){bail!("symbolic HEAD changed")}}
  Ok(State{object_format,head,symbolic_head,refs,symrefs})
+}
+pub(crate) fn mirror_heads_tags(repo:&Path)->Result<BTreeMap<String,String>>{
+ let state=read_state(repo)?;
+ Ok(state.refs.into_iter().filter(|(r,_)|r.starts_with("refs/heads/")||r.starts_with("refs/tags/")).collect())
 }
 fn digest(s:&State)->Result<String>{Ok(blake3::hash(&serde_json::to_vec(s)?).to_hex().to_string())}
 // Legacy schema-1 manifests remain readable, but malformed state cannot be
@@ -174,7 +178,11 @@ fn dirty_evidence(repo:&Path,bare:bool)->Value{
  while let Some(item)=parts.next(){if item.len()<3{continue}match &item[..2]{b"??"=>untracked+=1,b"!!"=>{},xy=>{tracked+=1;if xy.contains(&b'R')||xy.contains(&b'C'){let _=parts.next();}}}}
  json!({"status":if tracked+untracked==0{"clean"}else{"dirty"},"tracked_changed":tracked,"untracked_groups":untracked,"submodules_ignored":true})
 }
-pub fn create(repo:&Path,store:&Path,metadata:Option<Value>)->Result<Value>{
+pub fn create(repo:&Path,store:&Path,metadata:Option<Value>)->Result<Value>{create_inner(repo,store,metadata,None)}
+pub(crate) fn create_remote(repo:&Path,store:&Path,metadata:Value,slug:&str,github_id:u64)->Result<Value>{
+ create_inner(repo,store,Some(metadata),Some((slug,github_id)))
+}
+fn create_inner(repo:&Path,store:&Path,metadata:Option<Value>,remote:Option<(&str,u64)>)->Result<Value>{
  let repo=repo.canonicalize()?;if !repo.is_dir(){bail!("not a repository directory")}
  // Require exact repository root, not subdirectory. Bare repos also allowed.
  let bare=git(Some(&repo),&["rev-parse","--is-bare-repository"],false)?=="true";
@@ -192,7 +200,11 @@ pub fn create(repo:&Path,store:&Path,metadata:Option<Value>)->Result<Value>{
  ensure_external_destination(&store)?;
  if store.starts_with(&repo)||repo.starts_with(&store){bail!("backup store and source repository must be separate")}
  let origin_repo=local_origin(&repo)?;let state=read_state(&repo)?;let dirty=dirty_evidence(&repo,bare);
- let state_digest=digest(&state)?;let repo_id=blake3::hash(repo.as_os_str().as_encoded_bytes()).to_hex().to_string();
+ let state_digest=digest(&state)?;
+ let repo_id=if let Some((slug,id))=remote{
+  if !bare||origin_repo.as_deref()!=Some(slug)||id==0{bail!("remote capture mirror identity mismatch")}
+  blake3::hash(format!("github.com:{id}:{slug}").as_bytes()).to_hex().to_string()
+ }else{blake3::hash(repo.as_os_str().as_encoded_bytes()).to_hex().to_string()};
  let snapshot_id=blake3::hash(format!("v2:{repo_id}:{state_digest}:{}",origin_repo.as_deref().unwrap_or("no-origin")).as_bytes()).to_hex().to_string();
  let dest=store.join(&snapshot_id);
  if fs::symlink_metadata(&dest).is_ok(){
